@@ -1,15 +1,21 @@
 #!/usr/bin/env node
-import { resolve } from 'node:path';
+import { homedir } from 'node:os';
+import { isAbsolute, join, resolve } from 'node:path';
 import { startDashboard, discoverLanHost } from '../src/dashboard.mjs';
 import { createDashboardConfig, dashboardConfigPath, isAllowedDashboardHost, readDashboardConfig, writeDashboardConfig } from '../src/dashboard-auth.mjs';
+import { startService } from '../src/service.mjs';
+import { PersistentStore } from '../src/storage.mjs';
 
-const HELP = `Usage: spectre-dashboard.mjs [--lan] [--host IPv4] [--port PORT] [--config PATH]
+const stateHome = process.env.XDG_STATE_HOME;
+const DEFAULT_DATA_PATH = join(stateHome && isAbsolute(stateHome) ? stateHome : join(homedir(), '.local', 'state'), 'spectre', 'state.db');
+const HELP = `Usage: spectre-dashboard.mjs [--lan] [--host IPv4] [--port PORT] [--config PATH] [--data PATH]
 
 Binds to 127.0.0.1 by default. Use --lan to bind a configured or detected private IPv4 address.
+The dashboard and loopback service share persistent state. --data overrides the default XDG state path.
 The first start generates an administrator token and prints it once after the server listens.`;
 
 function parseArgs(args) {
-  const options = { lan: false, host: null, port: null, config: dashboardConfigPath() };
+  const options = { lan: false, host: null, port: null, config: dashboardConfigPath(), data: DEFAULT_DATA_PATH };
   for (let index = 0; index < args.length; index++) {
     const arg = args[index];
     if (arg === '--lan') {
@@ -17,11 +23,12 @@ function parseArgs(args) {
       continue;
     }
     if (arg === '--token' || arg.startsWith('--token=')) throw new Error('--token is forbidden; the token is generated on first start');
-    if (!['--host', '--port', '--config'].includes(arg)) throw new Error(`unknown option ${arg}`);
+    if (!['--host', '--port', '--config', '--data'].includes(arg)) throw new Error(`unknown option ${arg}`);
     const value = args[++index];
-    if (!value || value.startsWith('-')) throw new Error(`${arg} needs a value`);
+    if (!value || value.trim() === '' || value.startsWith('-')) throw new Error(`${arg} needs a value`);
     if (arg === '--host') options.host = value;
     else if (arg === '--config') options.config = resolve(value);
+    else if (arg === '--data') options.data = resolve(value);
     else {
       if (!/^\d+$/.test(value)) throw new Error('--port must be an integer from 0 to 65535');
       options.port = Number(value);
@@ -56,15 +63,22 @@ async function main() {
   if (!isAllowedDashboardHost(host)) throw new Error('dashboard host must be loopback or a private IPv4 address');
   if (host !== '127.0.0.1' && !options.lan) throw new Error('binding outside 127.0.0.1 requires --lan');
 
+  let store;
+  let service;
   let dashboard;
   try {
-    dashboard = await startDashboard({ host, port, credentials: config.credentials });
+    process.umask(0o077);
+    store = new PersistentStore(options.data);
+    service = await startService({ host: '127.0.0.1', port: 0, store });
+    dashboard = await startDashboard({ host, port, credentials: config.credentials, store });
     if (bootstrapped) {
       config.bind = { host, port };
       await writeDashboardConfig(options.config, config);
     }
   } catch (error) {
-    await dashboard?.stop().catch(() => {});
+    if (dashboard) await dashboard.stop().catch(() => {});
+    if (service) await service.stop().catch(() => {});
+    else store?.close();
     throw error;
   }
 
@@ -72,13 +86,22 @@ async function main() {
   async function stop() {
     if (stopping) return;
     stopping = true;
+    let stopError;
     try {
       await dashboard.stop();
-      process.exit(0);
     } catch (error) {
-      console.error(`ERROR: dashboard stop failed: ${error.message}`);
+      stopError = error;
+    }
+    try {
+      await service.stop();
+    } catch (error) {
+      stopError ??= error;
+    }
+    if (stopError) {
+      console.error(`ERROR: dashboard stop failed: ${stopError.message}`);
       process.exit(1);
     }
+    process.exit(0);
   }
   process.once('SIGINT', stop);
   process.once('SIGTERM', stop);
@@ -88,6 +111,7 @@ async function main() {
     service: 'spectre-dashboard',
     host: dashboard.host,
     port: dashboard.port,
+    service_port: Number(new URL(service.url).port),
     url: dashboard.url,
     ...(bootstrapped ? { token } : {}),
   }));

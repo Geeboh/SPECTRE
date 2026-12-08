@@ -11,8 +11,8 @@ import { test } from 'node:test';
 const launcher = fileURLToPath(new URL('../bin/spectre-dashboard.mjs', import.meta.url));
 const dispatcher = fileURLToPath(new URL('../bin/spectre.mjs', import.meta.url));
 
-function launch(args) {
-  const child = spawn(process.execPath, [launcher, ...args], { stdio: ['ignore', 'pipe', 'pipe'] });
+function launch(args, env = process.env) {
+  const child = spawn(process.execPath, [launcher, ...args], { stdio: ['ignore', 'pipe', 'pipe'], env });
   let stdout = '';
   let stderr = '';
   child.stdout.setEncoding('utf8').on('data', chunk => { stdout += chunk; });
@@ -53,17 +53,85 @@ test('dashboard help works through direct and spectre launchers', () => {
   const direct = spawnSync(process.execPath, [launcher, '--help'], { encoding: 'utf8' });
   assert.equal(direct.status, 0, direct.stderr);
   assert.match(direct.stdout, /--lan/);
+  assert.match(direct.stdout, /--data PATH/);
   const routed = spawnSync(process.execPath, [dispatcher, 'dashboard', '--help'], { encoding: 'utf8' });
   assert.equal(routed.status, 0, routed.stderr);
   assert.match(routed.stdout, /--config/);
+  assert.match(routed.stdout, /--data PATH/);
+});
+
+test('dashboard launcher rejects malformed data paths', () => {
+  for (const args of [['--data'], ['--data', '--lan'], ['--data', '   ']]) {
+    const result = spawnSync(process.execPath, [launcher, ...args], { encoding: 'utf8' });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /--data needs a value/);
+  }
+});
+
+test('dashboard launcher defaults state under XDG_STATE_HOME', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'spectre-dashboard-state-home-'));
+  const stateHome = join(root, 'state-home');
+  const configPath = join(root, 'dashboard-auth.json');
+  let handle;
+  try {
+    handle = launch(['--config', configPath, '--port', '0'], { ...process.env, XDG_STATE_HOME: stateHome });
+    await handle.ready;
+    const data = await stat(join(stateHome, 'spectre', 'state.db'));
+    assert.equal(data.isFile(), true);
+    if (process.platform !== 'win32') assert.equal(data.mode & 0o777, 0o600);
+  } finally {
+    if (handle) await stop(handle).catch(() => {});
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('dashboard launcher shares persistent state with its loopback service', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'spectre-dashboard-shared-store-'));
+  const configPath = join(root, 'dashboard-auth.json');
+  const dataPath = join(root, 'state.db');
+  const handle = launch(['--config', configPath, '--data', dataPath, '--port', '0']);
+  try {
+    const listening = await handle.ready;
+    assert.equal(Number.isInteger(listening.service_port), true);
+    assert.equal(listening.service_port > 0 && listening.service_port <= 65535, true);
+    assert.equal(Object.hasOwn(listening, 'service_url'), false);
+    assert.equal(new URL(listening.url).hostname, listening.host);
+    assert.equal(Number(new URL(listening.url).port), listening.port);
+    assert.notEqual(listening.service_port, listening.port);
+
+    const unauthorized = await fetch(`${listening.url}/v1/overview`);
+    assert.equal(unauthorized.status, 401);
+
+    const created = await fetch(`http://127.0.0.1:${listening.service_port}/v1/sessions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ project_id: 'dashboard-shared-store' }),
+    });
+    assert.equal(created.status, 201);
+    const session = await created.json();
+    const overview = await fetch(`${listening.url}/v1/overview`, {
+      headers: { authorization: `Bearer ${listening.token}` },
+    });
+    assert.equal(overview.status, 200);
+    assert.deepEqual(await overview.json(), {
+      schema_version: '1.0',
+      sessions: [{ session_id: session.session_id, state: 'created', revision: 0 }],
+      jobs: [],
+      truncated: false,
+    });
+  } finally {
+    await stop(handle).catch(() => {});
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 test('dashboard launcher writes hashed bootstrap credentials and only prints token once', async () => {
   const root = await mkdtemp(join(tmpdir(), 'spectre-dashboard-launcher-'));
   const configPath = join(root, 'dashboard-auth.json');
+  const dataPath = join(root, 'state.db');
   const handles = [];
   try {
-    const first = launch(['--config', configPath, '--port', '0']);
+    const first = launch(['--config', configPath, '--data', dataPath, '--port', '0']);
     handles.push(first);
     const firstRecord = await first.ready;
     assert.equal(firstRecord.status, 'listening');
@@ -83,7 +151,7 @@ test('dashboard launcher writes hashed bootstrap credentials and only prints tok
     assert.equal((await me.json()).role, 'administrator');
     await stop(first);
 
-    const second = launch(['--config', configPath]);
+    const second = launch(['--config', configPath, '--data', dataPath]);
     handles.push(second);
     const secondRecord = await second.ready;
     assert.equal(Object.hasOwn(secondRecord, 'token'), false);
