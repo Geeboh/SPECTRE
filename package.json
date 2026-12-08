@@ -2,6 +2,7 @@
   "name": "omp-playwright-fast",
   "version": "3.0.0-preview.1",
   "private": true,
+  "license": "MIT",
   "description": "OMP Playwright smart browser QA plugin: Chromium, Firefox, WebKit, impact analysis, bounded workers, timings",
   "type": "module",
   "bin": {
