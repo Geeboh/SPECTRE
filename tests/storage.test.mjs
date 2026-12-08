@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, linkSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { PersistentStore } from '../src/storage.mjs';
+import { PersistentStore, restoreDatabase } from '../src/storage.mjs';
 
 test('GA storage persists bounded records across reopen with WAL enabled', () => {
   const root = mkdtempSync(join(tmpdir(), 'spectre-storage-'));
@@ -86,6 +86,187 @@ test('GA storage removes staged backup artifacts after backup failure', async ()
     assert.deepEqual(readdirSync(root).filter(name => name.startsWith('.spectre-backup-')), []);
   } finally {
     store.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('GA storage restores a verified backup into an absent destination', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'spectre-restore-'));
+  const source = join(root, 'source.db');
+  const destination = join(root, 'restored.db');
+  const store = new PersistentStore(source);
+  try {
+    store.put('job', 'j_source', { state: 'queued' });
+    store.close();
+    const result = await restoreDatabase(source, destination);
+    assert.deepEqual(result, { source, destination, backup: null });
+    const restored = new PersistentStore(destination);
+    try {
+      assert.deepEqual(restored.get('job', 'j_source'), { state: 'queued' });
+      assert.equal(restored.integrityCheck(), true);
+    } finally {
+      restored.close();
+    }
+  } finally {
+    store.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('GA storage replaces an existing database only after creating a backup', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'spectre-restore-'));
+  const source = join(root, 'source.db');
+  const destination = join(root, 'current.db');
+  const backup = join(root, 'previous.db');
+  const sourceStore = new PersistentStore(source);
+  const destinationStore = new PersistentStore(destination);
+  try {
+    sourceStore.put('job', 'j_source', { state: 'queued' });
+    destinationStore.put('job', 'j_previous', { state: 'running' });
+    sourceStore.close();
+    destinationStore.close();
+    await assert.rejects(restoreDatabase(source, destination), /provide --backup/);
+    const result = await restoreDatabase(source, destination, { backup });
+    assert.deepEqual(result, { source, destination, backup });
+    const restored = new PersistentStore(destination);
+    const previous = new PersistentStore(backup);
+    try {
+      assert.deepEqual(restored.get('job', 'j_source'), { state: 'queued' });
+      assert.equal(restored.get('job', 'j_previous'), null);
+      assert.deepEqual(previous.get('job', 'j_previous'), { state: 'running' });
+      assert.equal(previous.get('job', 'j_source'), null);
+    } finally {
+      restored.close();
+      previous.close();
+    }
+  } finally {
+    sourceStore.close();
+    destinationStore.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('GA storage refuses a pre-existing named restore backup without changing it', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'spectre-restore-'));
+  const source = join(root, 'source.db');
+  const destination = join(root, 'current.db');
+  const backup = join(root, 'previous.db');
+  const sourceStore = new PersistentStore(source);
+  const destinationStore = new PersistentStore(destination);
+  try {
+    sourceStore.put('job', 'j_source', { state: 'queued' });
+    destinationStore.put('job', 'j_previous', { state: 'running' });
+    sourceStore.close();
+    destinationStore.close();
+    writeFileSync(backup, 'keep this backup');
+    await assert.rejects(restoreDatabase(source, destination, { backup }), /already exists/);
+    assert.equal(readFileSync(backup, 'utf8'), 'keep this backup');
+    const unchanged = new PersistentStore(destination);
+    try {
+      assert.deepEqual(unchanged.get('job', 'j_previous'), { state: 'running' });
+      assert.equal(unchanged.get('job', 'j_source'), null);
+    } finally {
+      unchanged.close();
+    }
+  } finally {
+    sourceStore.close();
+    destinationStore.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('GA storage rejects corrupt restore sources and preserves source and target', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'spectre-restore-'));
+  const source = join(root, 'corrupt.db');
+  const destination = join(root, 'current.db');
+  const store = new PersistentStore(destination);
+  try {
+    store.put('job', 'j_previous', { state: 'running' });
+    store.close();
+    writeFileSync(source, 'not a SQLite database');
+    const originalSource = readFileSync(source);
+    await assert.rejects(restoreDatabase(source, destination, { backup: join(root, 'previous.db') }));
+    assert.deepEqual(readFileSync(source), originalSource);
+    const unchanged = new PersistentStore(destination);
+    try {
+      assert.deepEqual(unchanged.get('job', 'j_previous'), { state: 'running' });
+    } finally {
+      unchanged.close();
+    }
+  } finally {
+    store.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('GA storage rejects restore when source and destination are the same file', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'spectre-restore-'));
+  const source = join(root, 'source.db');
+  const alias = join(root, 'alias.db');
+  const store = new PersistentStore(source);
+  try {
+    store.put('job', 'j_source', { state: 'queued' });
+    store.close();
+    linkSync(source, alias);
+    await assert.rejects(restoreDatabase(source, alias), /same file/);
+    const unchanged = new PersistentStore(source);
+    try {
+      assert.deepEqual(unchanged.get('job', 'j_source'), { state: 'queued' });
+    } finally {
+      unchanged.close();
+    }
+  } finally {
+    store.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('GA storage refuses to restore over an active store', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'spectre-restore-'));
+  const source = join(root, 'source.db');
+  const destination = join(root, 'current.db');
+  const backup = join(root, 'previous.db');
+  const sourceStore = new PersistentStore(source);
+  const destinationStore = new PersistentStore(destination);
+  try {
+    sourceStore.put('job', 'j_source', { state: 'queued' });
+    sourceStore.close();
+    await assert.rejects(restoreDatabase(source, destination, { backup }), /active or open store/);
+    assert.equal(existsSync(backup), false);
+  } finally {
+    sourceStore.close();
+    destinationStore.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('GA storage removes restore staging files and preserves databases after a late failure', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'spectre-restore-'));
+  const source = join(root, 'source.db');
+  const destination = join(root, 'current.db');
+  const blockedParent = join(root, 'not-a-directory');
+  const store = new PersistentStore(destination);
+  const sourceStore = new PersistentStore(source);
+  try {
+    store.put('job', 'j_previous', { state: 'running' });
+    sourceStore.put('job', 'j_source', { state: 'queued' });
+    store.close();
+    sourceStore.close();
+    writeFileSync(blockedParent, 'block');
+    const originalSource = readFileSync(source);
+    await assert.rejects(restoreDatabase(source, destination, { backup: join(blockedParent, 'previous.db') }));
+    assert.deepEqual(readFileSync(source), originalSource);
+    assert.deepEqual(readdirSync(root).filter(name => name.startsWith('.spectre-restore-') || name.startsWith('.spectre-backup-')), []);
+    const unchanged = new PersistentStore(destination);
+    try {
+      assert.deepEqual(unchanged.get('job', 'j_previous'), { state: 'running' });
+      assert.equal(unchanged.get('job', 'j_source'), null);
+    } finally {
+      unchanged.close();
+    }
+  } finally {
+    store.close();
+    sourceStore.close();
     rmSync(root, { recursive: true, force: true });
   }
 });

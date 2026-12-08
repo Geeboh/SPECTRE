@@ -7,14 +7,16 @@ const args = process.argv.slice(2);
 const command = args.shift() || 'version';
 const mapping = { version: 'version', doctor: 'doctor', plan: 'plan', test: 'run', run: 'run' };
 const isDashboard = command === 'dashboard';
+const isDataCommand = command === 'backup' || command === 'restore';
 const action = mapping[command];
-if (!isDashboard && !action) {
+if (!isDashboard && !isDataCommand && !action) {
   console.error(`ERROR: unsupported spectre command ${command}`);
   process.exit(2);
 }
 
-const runner = resolve(dirname(fileURLToPath(import.meta.url)), isDashboard ? 'spectre-dashboard.mjs' : 'pw-smart.mjs');
-const forwardedArgs = isDashboard ? args : [action, ...args];
+const bin = dirname(fileURLToPath(import.meta.url));
+const runner = resolve(bin, isDashboard ? 'spectre-dashboard.mjs' : isDataCommand ? 'spectre-data.mjs' : 'pw-smart.mjs');
+const forwardedArgs = isDashboard ? args : isDataCommand ? [command, ...args] : [action, ...args];
 const result = spawnSync(process.execPath, [runner, ...forwardedArgs], { cwd: process.cwd(), encoding: 'utf8' });
 if (result.stdout) process.stdout.write(result.stdout);
 if (result.stderr) process.stderr.write(result.stderr);

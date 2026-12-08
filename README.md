@@ -96,6 +96,28 @@ Copy **AGENTS.snippet.md** into your global OMP AGENTS.md (where your OMP versio
 
 You can also ask OMP to test changed browser behavior and it can choose the `playwright_fast` tool. For UI design: design with your design skill, implement, then validate in Chromium, plus the other engines for release. `/skill:playwright-fast` remains available.
 
+## v3 core preview
+
+The v3 core preview adds a dashboard launcher and a loopback service. Check the launcher options or start the dashboard:
+
+```bash
+node bin/spectre.mjs dashboard --help
+node bin/spectre-dashboard.mjs --help
+node bin/spectre.mjs dashboard
+node bin/spectre.mjs dashboard --lan --host 192.168.1.20 --port 4173
+```
+
+Both help commands list `--lan`, `--host`, `--port`, `--config`, and `--data`. The dashboard binds to `127.0.0.1` by default. Use `--lan` to bind a private IPv4 address; a non-loopback `--host` without `--lan` is rejected. The dashboard and loopback-only service share a private SQLite state database. The first start prints one administrator token after the server listens. Save it securely; the config stores token hashes and server-bound roles. Client-supplied role headers do not set permissions. The dashboard does not open a browser debug port.
+
+The loopback API supports metadata sessions and explicit Chromium sessions opened with `POST /v1/sessions` and `{"browser_engine":"chromium","browser_open":{"url":"http://127.0.0.1:3000"}}`. Read-only control discovery reports bounded controls from the main document only. Dashboard controls do not perform browser actions, and click/action API routes do not exist.
+
+Back up the SQLite state database with `node bin/spectre.mjs backup --data PATH --out PATH`. The backup uses SQLite's backup API and refuses to overwrite an existing destination.
+Restore into a new path with `node bin/spectre.mjs restore --data PATH --from BACKUP`. Replacing an existing database requires a new non-overwriting `--backup PATH`.
+
+This preview does not replace v2 workflows. Existing `pw-smart` CLI commands and `/pw-fast` commands remain available. Dashboard actions are metadata-only, the service stays loopback-only, and cross-device LAN access needs a manual test on each network. Optional M5 and M6 adapters are not included. This is not a general-availability release.
+
+Migration note: keep using `pw-smart` and `pw-fast` for existing Playwright workflows. Start the dashboard separately when you need the v3 preview; no existing v2 command is renamed or removed.
+
 ## Direct CLI from project root
 
 ```bash
