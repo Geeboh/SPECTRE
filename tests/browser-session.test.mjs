@@ -137,3 +137,34 @@ test('M2 browser session returns bounded navigation timing metadata', async () =
     await fixture.server.close();
   }
 });
+
+test('M2 browser session rejects malformed and non-web URLs with typed input errors', async () => {
+  const manager = new BrowserSessionManager();
+  await assert.rejects(() => manager.open({ url: 'not a URL', allowedOrigins: [] }), error => error.code === 'INVALID_INPUT');
+  await assert.rejects(() => manager.open({ url: 'file:///etc/passwd', allowedOrigins: ['null'] }), error => error.code === 'INVALID_INPUT');
+  await assert.rejects(() => manager.open({
+    url: 'http://example.com/',
+    allowedOrigins: ['http://*.example.com', 'http://example.com'],
+  }), error => error.code === 'INVALID_INPUT');
+});
+
+test('M2 browser session rejects redirects outside the allowlist and closes Chromium', async () => {
+  const destination = await fixtureServer();
+  const redirect = http.createServer((_req, res) => {
+    res.writeHead(302, { location: destination.url });
+    res.end();
+  });
+  await new Promise(resolve => redirect.listen(0, '127.0.0.1', resolve));
+  const url = `http://127.0.0.1:${redirect.address().port}/`;
+  const manager = new BrowserSessionManager();
+  try {
+    await assert.rejects(
+      () => manager.open({ engine: 'chromium', url, allowedOrigins: [new URL(url).origin] }),
+      error => error.code === 'UNTRUSTED_ORIGIN',
+    );
+    await manager.closeAll();
+  } finally {
+    await new Promise(resolve => redirect.close(resolve));
+    await new Promise(resolve => destination.server.close(resolve));
+  }
+});

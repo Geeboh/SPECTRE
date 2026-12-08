@@ -5,7 +5,7 @@ const TRANSITIONS = Object.freeze({
   starting: ['ready', 'failed'],
   ready: ['busy', 'closing', 'failed'],
   busy: ['ready', 'closing', 'failed'],
-  closing: ['closed'],
+  closing: ['closed', 'failed'],
   failed: ['closed'],
   closed: [],
 });
@@ -32,7 +32,7 @@ function requiredText(value, field) {
 export class SessionManager {
   #sessions = new Map();
 
-  create({ projectId, owner = 'local', allowedOrigins = [], browserEngine = 'chromium', backend = 'playwright', capabilities = [] } = {}) {
+  create({ projectId, owner = 'local', allowedOrigins = [], browserEngine = 'chromium', backend = 'playwright', capabilities = [], browserBacked = false } = {}) {
     requiredText(projectId, 'projectId');
     requiredText(owner, 'owner');
     requiredText(browserEngine, 'browserEngine');
@@ -51,6 +51,7 @@ export class SessionManager {
       created_at: new Date().toISOString(),
       revision: 0,
       capabilities: [...capabilities],
+      ...(browserBacked ? { browser_backed: true } : {}),
     };
     this.#sessions.set(session.session_id, session);
     return copy(session);

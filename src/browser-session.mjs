@@ -5,11 +5,33 @@ const BROWSERS = { chromium, firefox, webkit };
 const MAX_TEXT = 4096;
 const MAX_CONSOLE_MESSAGES = 64;
 const MAX_NETWORK_EVENTS = 128;
+const CLOSE_TIMEOUT_MS = 5000;
+const OPEN_TIMEOUT_MS = 30_000;
 
 function browserError(code, message) {
   const error = new Error(message);
   error.code = code;
   return error;
+}
+async function closeResources(context, browser) {
+  if (context) void Promise.resolve().then(() => context.close()).catch(() => {});
+  if (!browser) return true;
+  let timer;
+  try {
+    return await Promise.race([
+      Promise.resolve().then(() => browser.close()).then(() => true, () => false),
+      new Promise(resolve => {
+        timer = setTimeout(() => resolve(false), CLOSE_TIMEOUT_MS);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function throwIfAborted(signal) {
+  if (signal?.aborted) throw browserError('REQUEST_ABORTED', 'browser session opening was canceled');
 }
 
 function copy(session) {
@@ -19,18 +41,66 @@ function copy(session) {
 export class BrowserSessionManager {
   #sessions = new Map();
 
-  async open({ engine = 'chromium', url, allowedOrigins = [], headless = true } = {}) {
+  async open({ engine = 'chromium', url, allowedOrigins = [], headless = true, signal } = {}) {
     if (!Object.hasOwn(BROWSERS, engine)) throw browserError('UNSUPPORTED_CAPABILITY', `browser engine ${engine} is unavailable`);
     if (typeof url !== 'string' || url.trim() === '') throw browserError('INVALID_INPUT', 'url is required');
-    if (!Array.isArray(allowedOrigins)) throw browserError('INVALID_INPUT', 'allowedOrigins must be an array');
-    const target = new URL(url);
+    if (!Array.isArray(allowedOrigins) || allowedOrigins.some(origin => typeof origin !== 'string' || origin.trim() === '')) throw browserError('INVALID_INPUT', 'allowedOrigins must contain non-empty strings');
+    let target;
+    try {
+      target = new URL(url);
+    } catch {
+      throw browserError('INVALID_INPUT', 'url must be an absolute URL');
+    }
+    if (!['http:', 'https:'].includes(target.protocol)) throw browserError('INVALID_INPUT', 'url must use http or https');
+    if (allowedOrigins.some(origin => origin.includes('*'))) throw browserError('INVALID_INPUT', 'allowedOrigins cannot contain wildcard hosts');
     if (!allowedOrigins.includes(target.origin)) throw browserError('UNTRUSTED_ORIGIN', `origin ${target.origin} is not allowlisted`);
+    throwIfAborted(signal);
+
+    const sessionId = `bs_${randomUUID()}`;
     let browser;
     let context;
+    let page;
+    let cleanupPromise;
+    const item = {
+      session: {
+        session_id: sessionId,
+        state: 'starting',
+        revision: 0,
+        created_at: new Date().toISOString(),
+        engine,
+        backend: 'playwright',
+        browser_version: null,
+        url: target.href,
+        allowed_origins: [...allowedOrigins],
+        capabilities: ['page.goto', 'page.title', 'inspect.dom', 'inspect.console', 'inspect.network', 'inspect.a11y', 'inspect.css', 'inspect.storage', 'inspect.performance'],
+      },
+      browser: null,
+      context: null,
+      page: null,
+      consoleMessages: [],
+      consoleTruncated: false,
+      networkEvents: [],
+      networkTruncated: false,
+    };
+    const cleanup = () => {
+      if (!cleanupPromise) cleanupPromise = closeResources(context, browser);
+      return cleanupPromise;
+    };
+    const abortOpen = () => {
+      if (!browser) return;
+      void cleanup();
+    };
     try {
-      browser = await BROWSERS[engine].launch({ headless });
+      browser = await BROWSERS[engine].launch({ headless, timeout: OPEN_TIMEOUT_MS });
+      item.browser = browser;
+      this.#sessions.set(sessionId, item);
+      signal?.addEventListener('abort', abortOpen, { once: true });
+      throwIfAborted(signal);
       context = await browser.newContext();
-      const page = await context.newPage();
+      item.context = context;
+      throwIfAborted(signal);
+      page = await context.newPage();
+      item.page = page;
       const consoleMessages = [];
       let consoleTruncated = false;
       page.on('console', message => {
@@ -40,6 +110,8 @@ export class BrowserSessionManager {
         }
         consoleMessages.push({ type: message.type(), text: message.text().slice(0, MAX_TEXT) });
       });
+      item.consoleMessages = consoleMessages;
+      Object.defineProperty(item, 'consoleTruncated', { get: () => consoleTruncated });
       const networkEvents = [];
       let networkTruncated = false;
       const recordNetwork = event => {
@@ -51,26 +123,26 @@ export class BrowserSessionManager {
       };
       page.on('request', request => recordNetwork({ kind: 'request', url: request.url().slice(0, MAX_TEXT), method: request.method(), resource_type: request.resourceType() }));
       page.on('response', response => recordNetwork({ kind: 'response', url: response.url().slice(0, MAX_TEXT), status: response.status() }));
-      await page.goto(target.href, { waitUntil: 'domcontentloaded' });
-      const session = {
-        session_id: `bs_${randomUUID()}`,
+      item.networkEvents = networkEvents;
+      Object.defineProperty(item, 'networkTruncated', { get: () => networkTruncated });
+      await page.goto(target.href, { waitUntil: 'domcontentloaded', timeout: OPEN_TIMEOUT_MS });
+      throwIfAborted(signal);
+      const finalUrl = new URL(page.url());
+      if (!allowedOrigins.includes(finalUrl.origin)) throw browserError('UNTRUSTED_ORIGIN', `origin ${finalUrl.origin} is not allowlisted`);
+      item.session = {
+        ...item.session,
         state: 'ready',
-        revision: 0,
-        created_at: new Date().toISOString(),
-        engine,
-        backend: 'playwright',
         browser_version: browser.version(),
-        url: page.url(),
-        allowed_origins: [...allowedOrigins],
-        capabilities: ['page.goto', 'page.title', 'inspect.dom', 'inspect.console', 'inspect.network', 'inspect.a11y', 'inspect.css', 'inspect.storage', 'inspect.performance'],
+        url: finalUrl.href,
       };
-      this.#sessions.set(session.session_id, { session, browser, context, page, consoleMessages, get consoleTruncated() { return consoleTruncated; }, networkEvents, get networkTruncated() { return networkTruncated; } });
-      return copy(session);
+      return copy(item.session);
     } catch (error) {
-      await context?.close().catch(() => {});
-      await browser?.close().catch(() => {});
+      const closed = await cleanup();
+      item.session = { ...item.session, state: closed ? 'closed' : 'failed', revision: item.session.revision + 1 };
       if (error.code) throw error;
       throw browserError('BROWSER_LAUNCH_FAILED', String(error.message));
+    } finally {
+      signal?.removeEventListener('abort', abortOpen);
     }
   }
 
@@ -127,9 +199,30 @@ export class BrowserSessionManager {
     const item = this.#sessions.get(sessionId);
     if (!item) throw browserError('SESSION_NOT_FOUND', `session ${sessionId} was not found`);
     if (item.session.state === 'closed') return copy(item.session);
-    await item.context.close();
-    await item.browser.close();
-    item.session = { ...item.session, state: 'closed', revision: item.session.revision + 1 };
-    return copy(item.session);
+    if (item.closePromise) {
+      await item.closePromise;
+      return copy(item.session);
+    }
+    item.closePromise = (async () => {
+      const closed = await closeResources(item.context, item.browser);
+      if (!closed) {
+        item.session = { ...item.session, state: 'failed', revision: item.session.revision + 1 };
+        throw browserError('BROWSER_CLOSE_FAILED', 'browser session could not be closed');
+      }
+      item.session = { ...item.session, state: 'closed', revision: item.session.revision + 1 };
+    })();
+    try {
+      await item.closePromise;
+      return copy(item.session);
+    } finally {
+      item.closePromise = null;
+    }
+  }
+
+  async closeAll() {
+    const results = await Promise.allSettled([...this.#sessions.keys()].map(sessionId => this.close(sessionId)));
+    if (results.some(result => result.status === 'rejected')) {
+      throw browserError('BROWSER_CLOSE_FAILED', 'one or more browser sessions could not be closed');
+    }
   }
 }
