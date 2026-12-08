@@ -1,4 +1,5 @@
 import http from 'node:http';
+import https from 'node:https';
 import { randomBytes } from 'node:crypto';
 import { networkInterfaces } from 'node:os';
 import { credentialForDashboardToken, isAllowedDashboardHost, isPrivateIpv4, validateDashboardCredentials } from './dashboard-auth.mjs';
@@ -31,11 +32,19 @@ function principalFor(req, credentials) {
   if (typeof value !== 'string' || !value.startsWith(prefix)) return null;
   return credentialForDashboardToken(credentials, value.slice(prefix.length));
 }
+function validateDashboardTls(tls) {
+  if (tls === undefined) return;
+  if (!tls || typeof tls !== 'object' || Array.isArray(tls) ||
+      ![tls.key, tls.cert].every(value => Buffer.isBuffer(value) || typeof value === 'string')) {
+    throw new Error('dashboard TLS requires string or Buffer key and cert');
+  }
+}
 
-export async function startDashboard({ host = '127.0.0.1', port = DEFAULT_PORT, credentials, overview, sessionManager, jobManager, store, sessions, runs, evidence, settings = {} } = {}) {
+export async function startDashboard({ host = '127.0.0.1', port = DEFAULT_PORT, credentials, overview, sessionManager, jobManager, store, sessions, runs, evidence, settings = {}, tls } = {}) {
   if (!isAllowedDashboardHost(host)) throw new Error('dashboard host must be loopback or a private IPv4 interface');
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('dashboard port must be an integer from 0 to 65535');
   validateDashboardCredentials(credentials);
+  validateDashboardTls(tls);
   const overviewProvider = overview ?? (() => ({ sessions: store ? store.list('session') : sessions ? sessions() : sessionManager?.list() ?? [], jobs: store ? store.list('job') : runs ? runs() : jobManager?.list() ?? [] }));
   const sessionProvider = sessions ?? (() => store ? store.list('session') : sessionManager?.list() ?? []);
   const runProvider = runs ?? (() => store ? store.list('job') : jobManager?.list() ?? []);
@@ -53,8 +62,8 @@ export async function startDashboard({ host = '127.0.0.1', port = DEFAULT_PORT, 
     for (const client of clients) client.write(payload);
     return event;
   };
-  const server = http.createServer((req, res) => {
-    const requestUrl = new URL(`http://${host}:${server.address()?.port ?? port}`);
+  const requestHandler = (req, res) => {
+    const requestUrl = new URL(`${tls === undefined ? 'http' : 'https'}://${host}:${server.address()?.port ?? port}`);
     if (req.headers.host?.toLowerCase() !== requestUrl.host.toLowerCase()) {
       return json(res, 421, { schema_version: '1.0', error: { code: 'MISDIRECTED_REQUEST', message: 'Host does not match dashboard address' }, truncated: false });
     }
@@ -121,7 +130,7 @@ export async function startDashboard({ host = '127.0.0.1', port = DEFAULT_PORT, 
       return;
     }
     if (pathname === '/v1/events') {
-      const cursor = Number(new URL(req.url ?? '/', 'http://127.0.0.1').searchParams.get('cursor') ?? 0);
+      const cursor = Number(new URL(req.url ?? '/', requestUrl).searchParams.get('cursor') ?? 0);
       if (!Number.isInteger(cursor) || cursor < 0) return json(res, 400, { schema_version: '1.0', error: { code: 'INVALID_CURSOR', message: 'cursor must be a non-negative integer' }, truncated: false });
       res.writeHead(200, { 'cache-control': 'no-store', 'content-type': 'text/event-stream; charset=utf-8', connection: 'keep-alive', 'x-accel-buffering': 'no' });
       clients.add(res);
@@ -135,7 +144,8 @@ export async function startDashboard({ host = '127.0.0.1', port = DEFAULT_PORT, 
       return json(res, 200, { schema_version: '1.0', status: 'ok', role: principal.role });
     }
     return json(res, 404, { schema_version: '1.0', error: { code: 'NOT_FOUND', message: 'route not found' }, truncated: false });
-  });
+  };
+  const server = tls === undefined ? http.createServer(requestHandler) : https.createServer({ key: tls.key, cert: tls.cert }, requestHandler);
   await new Promise((resolve, reject) => {
     const onError = error => { server.off('listening', onListening); reject(error); };
     const onListening = () => { server.off('error', onError); resolve(); };
@@ -149,5 +159,5 @@ export async function startDashboard({ host = '127.0.0.1', port = DEFAULT_PORT, 
     clients.clear();
     await closeServer(server);
   };
-  return { host, port: boundPort, url: `http://${host}:${boundPort}`, publishEvent, stop };
+  return { host, port: boundPort, url: `${tls === undefined ? 'http' : 'https'}://${host}:${boundPort}`, publishEvent, stop };
 }

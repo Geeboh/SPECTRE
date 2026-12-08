@@ -100,10 +100,17 @@ The v3 core preview adds a dashboard launcher and a loopback service. Check the 
 node bin/spectre.mjs dashboard --help
 node bin/spectre-dashboard.mjs --help
 node bin/spectre.mjs dashboard
-node bin/spectre.mjs dashboard --lan --host 192.168.1.20 --port 4173
+node bin/spectre.mjs dashboard --lan --host 192.168.1.20 --port 4173 --tls-cert ./dashboard-cert.pem --tls-key ./dashboard-key.pem
 ```
 
-Both help commands list `--lan`, `--rotate-token`, `--host`, `--port`, `--config`, and `--data`. The dashboard binds to `127.0.0.1` by default. Use `--lan` to bind a private IPv4 address; a non-loopback `--host` without `--lan` is rejected. Use `--rotate-token` to replace the administrator token in an existing config; the new token prints after the server listens. The dashboard and loopback-only service share a private SQLite state database. The first start prints one administrator token after the server listens. Save it securely; the config stores token hashes and server-bound roles. Client-supplied role headers do not set permissions. The dashboard does not open a browser debug port.
+Both help commands list `--lan`, `--insecure-lan`, `--tls-cert PATH`, `--tls-key PATH`, `--rotate-token`, `--host`, `--port`, `--config`, and `--data`.
+The dashboard binds to `127.0.0.1` by default. Use `--lan` to bind a private IPv4 address. A non-loopback `--host` without `--lan` is rejected.
+Supply both TLS paths for an HTTPS URL and LAN access. `--insecure-lan` explicitly opts into non-loopback HTTP, is not a GA security mode, and cannot be combined with TLS.
+Readiness JSON reports `https` and `insecure_lan`.
+Use `--rotate-token` to replace the administrator token in an existing config. The new token prints after the server listens.
+The dashboard and loopback-only service share a private SQLite state database. The first start prints one administrator token after the server listens.
+Save the token securely. The config stores token hashes and server-bound roles. Client-supplied role headers do not set permissions.
+The dashboard does not open a browser debug port.
 
 The loopback API supports metadata sessions and explicit Chromium sessions opened with `POST /v1/sessions` and `{"browser_engine":"chromium","browser_open":{"url":"http://127.0.0.1:3000"}}`. Read-only control discovery reports bounded controls from the main document only. Dashboard controls do not perform browser actions, and click/action API routes do not exist.
 

@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { spawn, spawnSync } from 'node:child_process';
+import { get as httpsGet } from 'node:https';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -11,6 +12,45 @@ import { test } from 'node:test';
 
 const launcher = fileURLToPath(new URL('../bin/spectre-dashboard.mjs', import.meta.url));
 const dispatcher = fileURLToPath(new URL('../bin/spectre.mjs', import.meta.url));
+
+const TEST_TLS_KEY = `-----BEGIN EC PRIVATE KEY-----
+MHcCAQEEIFX/AED6FYEOrdEhrf/XMS5JNKqfy/izB1xCLVoowF6UoAoGCCqGSM49
+AwEHoUQDQgAEI7+MbBGNEIrk6aB5myPmhqS/Cm6RLW74F1vriXOEYOMKggEF6vDy
+mLrJX99pkf8/Fx871guCXVAC5R8BmfJJWw==
+-----END EC PRIVATE KEY-----
+`;
+const TEST_TLS_CERT = `-----BEGIN CERTIFICATE-----
+MIIBjjCCATSgAwIBAgIUCh9/zUA9YC0FsdORXfFrXNWuX1IwCgYIKoZIzj0EAwIw
+FDESMBAGA1UEAwwJMTI3LjAuMC4xMB4XDTI2MTIwODA1MzY0NVoXDTM2MTIwNTA1
+MzY0NVowFDESMBAGA1UEAwwJMTI3LjAuMC4xMFkwEwYHKoZIzj0CAQYIKoZIzj0D
+AQcDQgAEI7+MbBGNEIrk6aB5myPmhqS/Cm6RLW74F1vriXOEYOMKggEF6vDymLrJ
+X99pkf8/Fx871guCXVAC5R8BmfJJW6NkMGIwHQYDVR0OBBYEFBDqpQ5a2rE2z73A
+CNPn95JdVGg6MB8GA1UdIwQYMBaAFBDqpQ5a2rE2z73ACNPn95JdVGg6MA8GA1Ud
+EwEB/wQFMAMBAf8wDwYDVR0RBAgwBocEfwAAATAKBggqhkjOPQQDAgNIADBFAiEA
+nbFJqcX/c61sqJQmqV79+suYsI/7U0FxJ3gscsLiMk8CIAVjx3Lv7LIYAU39NcoS
+Kz9FHKPaURq48cd8RFwGu9yO
+-----END CERTIFICATE-----
+`;
+
+async function writeTlsPair(root) {
+  const certPath = join(root, 'dashboard-cert.pem');
+  const keyPath = join(root, 'dashboard-key.pem');
+  await writeFile(certPath, TEST_TLS_CERT, { mode: 0o600 });
+  await writeFile(keyPath, TEST_TLS_KEY, { mode: 0o600 });
+  return { certPath, keyPath };
+}
+
+function requestHttps(url, path, headers = {}) {
+  return new Promise((resolve, reject) => {
+    const request = httpsGet(new URL(path, url), { headers, rejectUnauthorized: false }, response => {
+      let body = '';
+      response.setEncoding('utf8');
+      response.on('data', chunk => { body += chunk; });
+      response.once('end', () => resolve({ status: response.statusCode, body }));
+    });
+    request.once('error', reject);
+  });
+}
 
 function launch(args, env = process.env, executable = launcher) {
   const child = spawn(process.execPath, [executable, ...args], { stdio: ['ignore', 'pipe', 'pipe'], env });
@@ -55,6 +95,9 @@ test('dashboard help works through direct and spectre launchers', () => {
   assert.equal(direct.status, 0, direct.stderr);
   assert.match(direct.stdout, /--insecure-lan/);
   assert.match(direct.stdout, /bearer tokens are sent without TLS/);
+  assert.match(direct.stdout, /--tls-cert PATH/);
+  assert.match(direct.stdout, /--tls-key PATH/);
+  assert.match(direct.stdout, /HTTPS/);
   assert.match(direct.stdout, /--rotate-token/);
   assert.match(direct.stdout, /--data PATH/);
   const routed = spawnSync(process.execPath, [dispatcher, 'dashboard', '--help'], { encoding: 'utf8' });
@@ -62,7 +105,97 @@ test('dashboard help works through direct and spectre launchers', () => {
   assert.match(routed.stdout, /--config/);
   assert.match(routed.stdout, /--insecure-lan/);
   assert.match(routed.stdout, /--rotate-token/);
+  assert.match(routed.stdout, /--tls-cert PATH/);
+  assert.match(routed.stdout, /--tls-key PATH/);
   assert.match(routed.stdout, /--data PATH/);
+});
+
+test('dashboard launcher requires both TLS flags before startup', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'spectre-dashboard-tls-pair-'));
+  const configPath = join(root, 'auth.json');
+  try {
+    for (const flag of ['--tls-cert', '--tls-key']) {
+      const result = spawnSync(process.execPath, [launcher, flag, join(root, 'missing.pem'), '--config', configPath, '--data', join(root, 'state.db')], { encoding: 'utf8' });
+      assert.equal(result.status, 1);
+      assert.match(result.stderr, /--tls-cert and --tls-key must be provided together/);
+    }
+    await assert.rejects(stat(configPath), { code: 'ENOENT' });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('dashboard launcher rejects TLS path errors before startup', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'spectre-dashboard-tls-paths-'));
+  const configPath = join(root, 'auth.json');
+  const dataPath = join(root, 'state.db');
+  try {
+    const missing = spawnSync(process.execPath, [launcher, '--tls-cert', join(root, 'missing-cert.pem'), '--tls-key', join(root, 'missing-key.pem'), '--config', configPath, '--data', dataPath], { encoding: 'utf8' });
+    assert.equal(missing.status, 1);
+    assert.match(missing.stderr, /TLS certificate path does not exist/);
+
+    const certDirectory = join(root, 'cert-directory');
+    const keyDirectory = join(root, 'key-directory');
+    await mkdir(certDirectory);
+    await mkdir(keyDirectory);
+    const nonRegular = spawnSync(process.execPath, [launcher, '--tls-cert', certDirectory, '--tls-key', keyDirectory, '--config', configPath, '--data', dataPath], { encoding: 'utf8' });
+    assert.equal(nonRegular.status, 1);
+    assert.match(nonRegular.stderr, /TLS certificate path must be a regular file/);
+
+    if (process.platform !== 'win32') {
+      const pair = await writeTlsPair(root);
+      const linkedCert = join(root, 'linked-cert.pem');
+      await symlink(pair.certPath, linkedCert);
+      const linked = spawnSync(process.execPath, [launcher, '--tls-cert', linkedCert, '--tls-key', pair.keyPath, '--config', configPath, '--data', dataPath], { encoding: 'utf8' });
+      assert.equal(linked.status, 1);
+      assert.match(linked.stderr, /TLS certificate path must not be a symlink/);
+    }
+    await assert.rejects(stat(configPath), { code: 'ENOENT' });
+    await assert.rejects(stat(dataPath), { code: 'ENOENT' });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('dashboard launcher rejects insecure LAN with TLS flags', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'spectre-dashboard-tls-conflict-'));
+  try {
+    const pair = await writeTlsPair(root);
+    const result = spawnSync(process.execPath, [launcher, '--insecure-lan', '--tls-cert', pair.certPath, '--tls-key', pair.keyPath, '--config', join(root, 'auth.json'), '--data', join(root, 'state.db')], { encoding: 'utf8' });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /--insecure-lan cannot be used with TLS/);
+    await assert.rejects(stat(join(root, 'auth.json')), { code: 'ENOENT' });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('dashboard launcher serves HTTPS with supplied certificate and key', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'spectre-dashboard-tls-https-'));
+  let handle;
+  try {
+    const pair = await writeTlsPair(root);
+    handle = launch(['--tls-cert', pair.certPath, '--tls-key', pair.keyPath, '--config', join(root, 'auth.json'), '--data', join(root, 'state.db'), '--port', '0']);
+    const ready = await handle.ready;
+    assert.equal(ready.https, true);
+    assert.equal(ready.insecure_lan, false);
+    assert.equal(new URL(ready.url).protocol, 'https:');
+    assert.match(ready.url, /^https:\/\/127\.0\.0\.1:\d+$/);
+    const savedConfig = await readFile(join(root, 'auth.json'), 'utf8');
+    assert.equal(savedConfig.includes(TEST_TLS_KEY), false);
+    assert.equal(savedConfig.includes(TEST_TLS_CERT), false);
+
+    const shell = await requestHttps(ready.url, '/');
+    assert.equal(shell.status, 200);
+    assert.match(shell.body, /SPECTRE dashboard/);
+    const headers = { authorization: `Bearer ${ready.token}` };
+    const health = await requestHttps(ready.url, '/v1/health', { ...headers, origin: ready.url });
+    assert.equal(health.status, 200);
+    assert.equal(JSON.parse(health.body).status, 'ok');
+  } finally {
+    if (handle) await stop(handle).catch(() => {});
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 test('spectre dashboard streams readiness JSON and keeps running', async () => {
