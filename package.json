@@ -1,11 +1,14 @@
 {
   "name": "omp-playwright-fast",
-  "version": "2.0.3",
+  "version": "3.0.0-preview.1",
   "private": true,
+  "license": "MIT",
   "description": "OMP Playwright smart browser QA plugin: Chromium, Firefox, WebKit, impact analysis, bounded workers, timings",
   "type": "module",
   "bin": {
-    "omp-pw-fast": "./bin/pw-smart.mjs"
+    "omp-pw-fast": "./bin/pw-smart.mjs",
+    "spectre-service": "./bin/spectre-service.mjs",
+    "spectre": "./bin/spectre.mjs"
   },
   "omp": {
     "extensions": [
@@ -20,9 +23,15 @@
     "AGENTS.snippet.md"
   ],
   "engines": {
-    "node": ">=20"
+    "node": ">=24"
   },
   "scripts": {
     "test": "node --test tests/*.test.mjs"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.65.2"
+  },
+  "dependencies": {
+    "playwright": "1.65.2"
   }
 }

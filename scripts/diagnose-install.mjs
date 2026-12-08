@@ -7,13 +7,17 @@ import { existsSync, lstatSync, realpathSync, readdirSync, readFileSync } from '
 import { homedir } from 'node:os';
 import { resolve, join, dirname } from 'node:path';
 
-const EXPECTED = '2.0.3';
+const EXPECTED = '3.0.0-preview.1';
 const PLUGIN = 'omp-playwright-fast';
 const args = process.argv.slice(2);
 let project = process.cwd();
 let asJson = false;
 for (let i=0;i<args.length;i++) {
-  if (args[i] === '--project') project = resolve(args[++i] || '');
+  if (args[i] === '--project') {
+    const value = args[++i];
+    if (!value?.trim() || value.startsWith('-')) { console.error('--project needs a directory value'); process.exit(2); }
+    project = resolve(value);
+  }
   else if (args[i] === '--json') asJson = true;
   else if (args[i] === '--help') {
     console.log('node scripts/diagnose-install.mjs [--project /code/project] [--json]');

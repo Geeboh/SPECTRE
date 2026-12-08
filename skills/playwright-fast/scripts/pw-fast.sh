@@ -5,8 +5,8 @@ PROFILE=quick; BROWSER=chromium; WORKERS=""; SHARD=""; DRY=0; WITH_DEPS=0; CI_MO
 usage(){ cat <<'HELP'
 pw-fast.sh <doctor|setup|run|help> [options]
   --profile smoke|quick|changed|failed|matrix|full (default quick)
-  --browser chromium|firefox|webkit|all (setup; run overrides selected profile)
-  --workers N       positive integer, maximum worker pool size
+  --browser chromium|firefox|webkit|all (setup only; run uses Chromium except matrix/full)
+  --workers N       positive integer, maximum 32 workers
   --shard I/N        Playwright shard (intended for separate CI agents)
   --target PATTERN   Playwright test file path or filter
   --grep REGEX       Playwright test title/tag filter
@@ -33,7 +33,7 @@ done
 [[ -f package.json ]] || { [[ "$COMMAND" == help ]] && { usage; exit 0; }; die 'Run from a Node project root (package.json missing).'; }
 case "$BROWSER" in chromium|firefox|webkit|all) ;; *) die 'Invalid browser' ;; esac
 case "$PROFILE" in smoke|quick|changed|failed|matrix|full) ;; *) die 'Invalid profile' ;; esac
-if [[ -n "$WORKERS" ]]; then [[ "$WORKERS" =~ ^[1-9][0-9]*$ ]] || die 'workers must be positive integer'; fi
+if [[ -n "$WORKERS" ]]; then [[ "$WORKERS" =~ ^[1-9][0-9]*$ ]] && ((WORKERS<=32)) || die 'workers must be 1..32'; fi
 if [[ -n "$MAX_FAILURES" ]]; then [[ "$MAX_FAILURES" =~ ^[1-9][0-9]*$ ]] || die 'max-failures must be positive integer'; fi
 if [[ -n "$SHARD" ]]; then [[ "$SHARD" =~ ^[1-9][0-9]*/[1-9][0-9]*$ ]] || die 'shard should be I/N'; I="${SHARD%/*}"; N="${SHARD#*/}"; ((I<=N)) || die 'shard index exceeds total'; fi
 PM=npm

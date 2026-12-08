@@ -10,7 +10,7 @@ export default defineConfig({
   workers,
   timeout: 20_000,
   expect: { timeout: 5_000 },
-  reporter: process.env.CI ? [['line'], ['html', { open: 'never' }]] : [['line'], ['html', { open: 'never' }]],
+  reporter: [['line'], ['html', { open: 'never' }]],
   use: {
     baseURL: process.env.PW_BASE_URL || 'http://127.0.0.1:3000',
     trace: 'retain-on-failure',
