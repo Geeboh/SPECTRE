@@ -1063,4 +1063,24 @@ test('service applies dashboard concurrency settings to queued work', async () =
     await service.stop();
   }
 });
+test('service does not schedule retention when listen fails', async () => {
+  const blocker = http.createServer();
+  await new Promise(resolve => blocker.listen(0, '127.0.0.1', resolve));
+  const originalSetInterval = globalThis.setInterval;
+  const scheduledIntervals = [];
+  globalThis.setInterval = (callback, delay) => {
+    scheduledIntervals.push({ callback, delay });
+    return { unref() {} };
+  };
+  try {
+    await assert.rejects(
+      startServiceRaw({ host: '127.0.0.1', port: blocker.address().port }),
+      { code: 'EADDRINUSE' },
+    );
+    assert.deepEqual(scheduledIntervals, []);
+  } finally {
+    globalThis.setInterval = originalSetInterval;
+    await new Promise(resolve => blocker.close(resolve));
+  }
+});
 
