@@ -15,8 +15,13 @@ async function withService(run) {
 }
 
 async function browserFixture() {
-  const server = http.createServer((_req, res) => {
+  const server = http.createServer((req, res) => {
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    if (req.url === '/controls') {
+      const extras = Array.from({ length: 70 }, (_, index) => `<button>Extra ${index}</button>`).join('');
+      res.end(`<title>service control fixture</title><button>Repeat</button><button>Repeat</button><button hidden aria-label="Hidden control"></button><button disabled>Disabled control</button><input type="checkbox" aria-label="Subscribe"><a href="/next">Continue</a><iframe title="frame" srcdoc="<button>Frame only</button>"></iframe>${extras}`);
+      return;
+    }
     res.end('<title>service browser fixture</title><main>ready</main>');
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -178,6 +183,56 @@ test('service recovers persisted running jobs as incomplete', async () => {
   }
 });
 
+test('service marks persisted live browser sessions failed after restart', async () => {
+  const { mkdtempSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { PersistentStore } = await import('../src/storage.mjs');
+  const root = mkdtempSync(join(tmpdir(), 'spectre-browser-recovery-'));
+  const store = new PersistentStore(join(root, 'state.db'));
+  const browserSession = {
+    session_id: 's_browser_recovered',
+    project_id: 'recovery-project',
+    owner: 'local',
+    allowed_origins: [],
+    browser_engine: 'chromium',
+    backend: 'playwright',
+    context_id: null,
+    state: 'ready',
+    created_at: new Date().toISOString(),
+    revision: 3,
+    capabilities: [],
+    browser_backed: true,
+  };
+  const legacySession = {
+    ...browserSession,
+    session_id: 's_legacy_recovered',
+  };
+  delete legacySession.browser_backed;
+  store.put('session', browserSession.session_id, browserSession);
+  store.put('session', legacySession.session_id, legacySession);
+  let opened = 0;
+  const browserSessionManager = { open: async () => { opened++; }, closeAll: async () => {} };
+  const service = await startService({ port: 0, store, browserSessionManager });
+  try {
+    const response = await fetch(`${service.url}/v1/sessions`);
+    const { sessions } = await response.json();
+    const recoveredBrowser = sessions.find(session => session.session_id === browserSession.session_id);
+    const recoveredLegacy = sessions.find(session => session.session_id === legacySession.session_id);
+    assert.equal(recoveredBrowser.state, 'failed');
+    assert.equal(recoveredBrowser.revision, 4);
+    assert.equal(store.get('session', browserSession.session_id).state, 'failed');
+    assert.equal(store.get('session', browserSession.session_id).revision, 4);
+    assert.equal(recoveredLegacy.state, 'ready');
+    assert.equal(recoveredLegacy.revision, 3);
+    assert.equal(recoveredBrowser.context_id, null);
+    assert.equal(opened, 0);
+  } finally {
+    await service.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 
 test('M1 service refuses non-loopback binding', async () => {
   await assert.rejects(() => startService({ host: '0.0.0.0', port: 0 }), /loopback/i);
@@ -271,6 +326,132 @@ test('service opens and closes real Chromium sessions without exposing browser I
     } finally {
       await new Promise(resolve => fixture.server.close(resolve));
     }
+  }
+});
+
+test('service discovers bounded browser controls through the public session route', async () => {
+  const fixture = await browserFixture();
+  class TrackingBrowserSessionManager extends BrowserSessionManager {
+    openedIds = [];
+
+    async open(options) {
+      const session = await super.open(options);
+      this.openedIds.push(session.session_id);
+      return session;
+    }
+  }
+  const browserSessionManager = new TrackingBrowserSessionManager();
+  const service = await startService({ port: 0, browserSessionManager });
+  try {
+    const create = await fetch(`${service.url}/v1/sessions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        project_id: 'browser-controls-project',
+        allowed_origins: [fixture.origin],
+        browser_engine: 'chromium',
+        browser_open: { url: `${fixture.url}controls` },
+      }),
+    });
+    const created = await create.json();
+    const route = `${service.url}/v1/sessions/${created.session.session_id}/browser/controls/discover`;
+    const discover = async body => fetch(route, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+
+    const response = await discover({ revision: created.session.revision });
+    const result = await response.json();
+    assert.equal(response.status, 200);
+    assert.equal(result.schema_version, '1.0');
+    assert.equal(result.session_id, created.session.session_id);
+    assert.equal(result.revision, created.session.revision);
+    assert.equal(result.frame_scope, 'main-document-only');
+    assert.equal(result.frames_omitted, true);
+    assert.equal(result.controls.length, 64);
+    assert.equal(result.truncated, true);
+    assert.deepEqual(Object.keys(result).sort(), ['controls', 'frame_scope', 'frames_omitted', 'page', 'revision', 'schema_version', 'session_id', 'truncated']);
+    assert.deepEqual(Object.keys(result.page).sort(), ['origin', 'title', 'url']);
+    assert.equal(result.page.url, `${fixture.url}controls`);
+    assert.equal(result.page.origin, fixture.origin);
+    assert.equal(result.page.title, 'service control fixture');
+    assert.ok(result.controls.every(control => control.accessible_name.length <= 256));
+    const controlKeys = ['accessible_name', 'control_ref', 'disabled', 'enabled', 'kind', 'visible'];
+    assert.ok(result.controls.every(control => JSON.stringify(Object.keys(control).sort()) === JSON.stringify(controlKeys)));
+    assert.equal(result.controls.filter(control => control.accessible_name === 'Repeat').length, 2);
+    assert.equal(new Set(result.controls.filter(control => control.accessible_name === 'Repeat').map(control => control.control_ref)).size, 2);
+    const hidden = result.controls.find(control => !control.visible);
+    assert.ok(hidden);
+    assert.equal(hidden.accessible_name, 'Hidden control');
+    assert.equal(hidden.enabled, true);
+    assert.equal(hidden.disabled, false);
+    const disabled = result.controls.find(control => control.accessible_name === 'Disabled control');
+    assert.equal(disabled.visible, true);
+    assert.equal(disabled.enabled, false);
+    assert.equal(disabled.disabled, true);
+    assert.equal(result.controls.find(control => control.accessible_name === 'Subscribe')?.kind, 'checkbox');
+    assert.equal(result.controls.find(control => control.accessible_name === 'Continue')?.kind, 'link');
+    assert.equal(result.controls.some(control => control.accessible_name === 'Frame only'), false);
+    const json = JSON.stringify(result);
+    assert.equal(json.includes('bs_'), false);
+    assert.equal(json.includes('selector'), false);
+    assert.equal(json.includes('script'), false);
+    assert.ok(Buffer.byteLength(json) <= 64 * 1024);
+    const oneControl = await discover({ revision: created.session.revision, limit: 1 });
+    assert.equal(oneControl.status, 200);
+    const oneControlBody = await oneControl.json();
+    assert.equal(oneControlBody.controls.length, 1);
+    assert.equal(oneControlBody.truncated, true);
+
+    const stale = await discover({ revision: created.session.revision - 1 });
+    assert.equal(stale.status, 409);
+    assert.equal((await stale.json()).error.code, 'STALE_SESSION_REVISION');
+    const tooMany = await discover({ revision: created.session.revision, limit: 65 });
+    assert.equal(tooMany.status, 400);
+    assert.equal((await tooMany.json()).error.code, 'INVALID_INPUT');
+    const tooSmall = await discover({ revision: created.session.revision, limit: 0 });
+    assert.equal(tooSmall.status, 400);
+    assert.equal((await tooSmall.json()).error.code, 'INVALID_INPUT');
+    const unknown = await discover({ revision: created.session.revision, selector: 'button' });
+    assert.equal(unknown.status, 400);
+    assert.equal((await unknown.json()).error.code, 'INVALID_INPUT');
+    const nonbrowser = await fetch(`${service.url}/v1/sessions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ project_id: 'metadata-only-session' }),
+    });
+    const nonbrowserSession = await nonbrowser.json();
+    const rejectedNonbrowser = await fetch(`${service.url}/v1/sessions/${nonbrowserSession.session_id}/browser/controls/discover`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ revision: nonbrowserSession.revision }),
+    });
+    assert.equal(rejectedNonbrowser.status, 409);
+    assert.equal((await rejectedNonbrowser.json()).error.code, 'BROWSER_SESSION_UNAVAILABLE');
+    const privateId = browserSessionManager.openedIds[0];
+    const privateRoute = `${service.url}/v1/sessions/${privateId}/browser/controls/discover`;
+    const privateResponse = await fetch(privateRoute, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ revision: created.session.revision }),
+    });
+    assert.equal(privateResponse.status, 409);
+    const privateError = JSON.stringify(await privateResponse.json());
+    assert.equal(privateError.includes(privateId), false);
+    assert.equal(privateError.includes('bs_'), false);
+    const close = await fetch(`${service.url}/v1/sessions/${created.session.session_id}/browser/close`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ revision: created.session.revision }),
+    });
+    const closed = await close.json();
+    const rejectedClosed = await discover({ revision: closed.session.revision });
+    assert.equal(rejectedClosed.status, 409);
+    assert.equal((await rejectedClosed.json()).error.code, 'SESSION_CLOSED');
+  } finally {
+    await service.stop();
+    await new Promise(resolve => fixture.server.close(resolve));
   }
 });
 

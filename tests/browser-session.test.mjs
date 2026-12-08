@@ -5,6 +5,12 @@ import { BrowserSessionManager } from '../src/browser-session.mjs';
 
 async function fixtureServer() {
   const server = http.createServer((req, res) => {
+    if (req.url === '/controls') {
+      const extras = Array.from({ length: 70 }, (_, index) => `<button>Extra ${index}</button>`).join('');
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end(`<title>SPECTRE control fixture</title><button>Repeat</button><button>Repeat</button><button hidden aria-label="Hidden control"></button><button disabled>Disabled control</button><input type="checkbox" aria-label="Subscribe"><a href="/next">Continue</a><iframe title="frame" srcdoc="<button>Frame only</button>"></iframe><button aria-label="${'N'.repeat(300)}"></button>${extras}`);
+      return;
+    }
     if (req.url === '/api/data') {
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end('{"ready":true}');
@@ -18,6 +24,50 @@ async function fixtureServer() {
   const url = `http://127.0.0.1:${address.port}/`;
   return { server, url, origin: new URL(url).origin };
 }
+
+test('M2 browser session discovers bounded main-frame controls', async () => {
+  const fixture = await fixtureServer();
+  const manager = new BrowserSessionManager();
+  let session;
+  try {
+    session = await manager.open({ engine: 'chromium', url: `${fixture.url}controls`, allowedOrigins: [fixture.origin] });
+    const discovery = await manager.discoverControls(session.session_id);
+    assert.equal(discovery.controls.length, 64);
+    assert.equal(discovery.truncated, true);
+    assert.equal(discovery.page.title, 'SPECTRE control fixture');
+    assert.ok(discovery.controls.every(control => control.accessible_name.length <= 256));
+
+    const repeats = discovery.controls.filter(control => control.kind === 'button' && control.accessible_name === 'Repeat');
+    assert.equal(repeats.length, 2);
+    assert.notEqual(repeats[0].control_ref, repeats[1].control_ref);
+    const hidden = discovery.controls.find(control => !control.visible);
+    assert.ok(hidden);
+    assert.equal(hidden.accessible_name, 'Hidden control');
+    assert.equal(hidden.enabled, true);
+    assert.equal(hidden.disabled, false);
+    const disabled = discovery.controls.find(control => control.accessible_name === 'Disabled control');
+    assert.equal(disabled.visible, true);
+    assert.equal(disabled.enabled, false);
+    assert.equal(disabled.disabled, true);
+    assert.equal(discovery.controls.find(control => control.accessible_name === 'Subscribe')?.kind, 'checkbox');
+    assert.equal(discovery.controls.find(control => control.accessible_name === 'Continue')?.kind, 'link');
+    assert.equal(discovery.controls.some(control => control.accessible_name === 'Frame only'), false);
+    assert.equal(discovery.controls.find(control => control.accessible_name.startsWith('N'.repeat(20)))?.accessible_name.length, 256);
+
+    const json = JSON.stringify(discovery);
+    assert.equal(json.includes('bs_'), false);
+    assert.equal(json.includes('selector'), false);
+    assert.equal(json.includes('script'), false);
+    assert.ok(Buffer.byteLength(json) <= 64 * 1024);
+
+    await assert.rejects(() => manager.discoverControls(session.session_id, { limit: 65 }), error => error.code === 'INVALID_INPUT');
+    await manager.close(session.session_id);
+    await assert.rejects(() => manager.discoverControls(session.session_id), error => error.code === 'SESSION_CLOSED');
+  } finally {
+    if (session) await manager.close(session.session_id).catch(() => {});
+    await new Promise(resolve => fixture.server.close(resolve));
+  }
+});
 
 test('M2 browser session opens, inspects, and closes an allowlisted Chromium page', async () => {
   const fixture = await fixtureServer();

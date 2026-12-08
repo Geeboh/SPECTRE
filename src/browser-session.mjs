@@ -7,6 +7,18 @@ const MAX_CONSOLE_MESSAGES = 64;
 const MAX_NETWORK_EVENTS = 128;
 const CLOSE_TIMEOUT_MS = 5000;
 const OPEN_TIMEOUT_MS = 30_000;
+const MAX_CONTROL_COUNT = 64;
+const CONTROL_SELECTOR = 'button, [role="button"], input[type="button"], input[type="submit"], input[type="reset"], input[type="checkbox"], input[type="radio"], select, textarea, a[href]';
+
+function controlName(snapshot, fallback = '') {
+  const match = snapshot.trimStart().match(/^(?:-\s*)?[^\s]+ "((?:[^"\\]|\\.)*)"/);
+  if (!match) return fallback;
+  try {
+    return JSON.parse(`"${match[1]}"`);
+  } catch {
+    return match[1];
+  }
+}
 
 function browserError(code, message) {
   const error = new Error(message);
@@ -143,6 +155,62 @@ export class BrowserSessionManager {
       throw browserError('BROWSER_LAUNCH_FAILED', String(error.message));
     } finally {
       signal?.removeEventListener('abort', abortOpen);
+    }
+  }
+
+  async discoverControls(sessionId, { limit = MAX_CONTROL_COUNT } = {}) {
+    const item = this.#sessions.get(sessionId);
+    if (!item) throw browserError('SESSION_NOT_FOUND', `session ${sessionId} was not found`);
+    if (!Number.isInteger(limit) || limit < 1 || limit > MAX_CONTROL_COUNT) throw browserError('INVALID_INPUT', 'control limit must be an integer from 1 to 64');
+    if (item.session.state !== 'ready' || item.page.isClosed()) throw browserError('SESSION_CLOSED', `session ${sessionId} is not ready`);
+
+    const matches = item.page.locator(CONTROL_SELECTOR);
+    const controls = [];
+    let truncated = false;
+    try {
+      const count = await matches.count();
+      truncated = count > limit;
+      for (let index = 0; index < Math.min(count, limit); index++) {
+        const locator = matches.nth(index);
+        const [visible, enabled, snapshot, metadata] = await Promise.all([
+          locator.isVisible(),
+          locator.isEnabled(),
+          locator.ariaSnapshot(),
+          locator.evaluate(element => {
+            const type = element.getAttribute('type')?.toLowerCase();
+            let kind = 'button';
+            if (element.localName === 'a') kind = 'link';
+            else if (element.localName === 'input' && (type === 'checkbox' || type === 'radio')) kind = type;
+            else if (element.localName === 'select') kind = 'select';
+            else if (element.localName === 'textarea') kind = 'textarea';
+            return { kind, name: element.getAttribute('aria-label') ?? element.getAttribute('title') ?? '' };
+          }),
+        ]);
+        const name = controlName(snapshot, metadata.name);
+        if (name.length > 256) truncated = true;
+        const control_ref = randomUUID();
+        controls.push({
+          control_ref,
+          kind: metadata.kind,
+          accessible_name: name.slice(0, 256),
+          visible,
+          enabled,
+          disabled: !enabled,
+        });
+      }
+
+      const url = item.page.url();
+      const title = await item.page.title();
+      if (url.length > MAX_TEXT || title.length > MAX_TEXT) truncated = true;
+      if (item.session.state !== 'ready' || item.page.isClosed()) throw browserError('SESSION_CLOSED', `session ${sessionId} is not ready`);
+      return {
+        page: { url: url.slice(0, MAX_TEXT), origin: new URL(url).origin, title: title.slice(0, MAX_TEXT) },
+        controls,
+        truncated,
+      };
+    } catch (error) {
+      if (item.session.state !== 'ready' || item.page.isClosed()) throw browserError('SESSION_CLOSED', `session ${sessionId} is not ready`);
+      throw error;
     }
   }
 

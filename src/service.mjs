@@ -192,6 +192,51 @@ async function closeBrowserSession(req, res, sessionId, service) {
   return boundedJson(res, 200, { schema_version: '1.0', session: latest, truncated: false });
 }
 
+async function discoverBrowserControls(req, res, publicSessionId, service) {
+  const body = await readJson(req);
+  if (Object.keys(body).some(key => !['revision', 'limit'].includes(key))) throw serviceError('INVALID_INPUT', 'control discovery accepts only revision and limit');
+  if (!Number.isInteger(body.revision)) throw serviceError('INVALID_INPUT', 'revision must be an integer');
+  if (body.limit !== undefined && (!Number.isInteger(body.limit) || body.limit < 1 || body.limit > 64)) throw serviceError('INVALID_INPUT', 'limit must be an integer from 1 to 64');
+
+  let current;
+  try {
+    current = service.sessionManager.get(publicSessionId);
+  } catch (error) {
+    throw publicBrowserError(error);
+  }
+  if (body.revision !== current.revision) throw serviceError('STALE_SESSION_REVISION', `session ${publicSessionId} revision is ${current.revision}`);
+  if (!current.browser_backed) throw serviceError('BROWSER_SESSION_UNAVAILABLE', 'session is not browser-backed');
+  if (current.state !== 'ready') throw serviceError('SESSION_CLOSED', 'browser session is not ready');
+
+  const browserSessionId = service.browserSessions.get(publicSessionId);
+  if (!browserSessionId) throw serviceError('BROWSER_SESSION_UNAVAILABLE', 'browser session is unavailable');
+  let discovery;
+  try {
+    discovery = await service.browserSessionManager.discoverControls(browserSessionId, { limit: body.limit });
+  } catch (error) {
+    throw publicBrowserError(error);
+  }
+
+  let latest;
+  try {
+    latest = service.sessionManager.get(publicSessionId);
+  } catch (error) {
+    throw publicBrowserError(error);
+  }
+  if (latest.revision !== body.revision) throw serviceError('STALE_SESSION_REVISION', `session ${publicSessionId} revision is ${latest.revision}`);
+  if (latest.state !== 'ready') throw serviceError('SESSION_CLOSED', 'browser session is not ready');
+  return boundedJson(res, 200, {
+    schema_version: '1.0',
+    session_id: publicSessionId,
+    revision: latest.revision,
+    frame_scope: 'main-document-only',
+    page: discovery.page,
+    controls: discovery.controls,
+    frames_omitted: true,
+    truncated: discovery.truncated,
+  });
+}
+
 function errorStatus(error) {
   if (error.code === 'BODY_TOO_LARGE') return 413;
   if (['INVALID_INPUT', 'INVALID_SESSION', 'INVALID_JOB', 'INVALID_JOB_TRANSITION', 'STALE_JOB_REVISION', 'UNTRUSTED_ORIGIN', 'UNSUPPORTED_CAPABILITY'].includes(error.code)) return 400;
@@ -267,6 +312,11 @@ async function handleRequest(req, res, service) {
     }
     return json(res, 405, errorBody('METHOD_NOT_ALLOWED', 'run supports GET and POST cancel'));
   }
+  const browserControlsMatch = pathname.match(/^\/v1\/sessions\/([^/]+)\/browser\/controls\/discover$/);
+  if (browserControlsMatch) {
+    if (req.method !== 'POST') return json(res, 405, errorBody('METHOD_NOT_ALLOWED', 'browser control discovery supports POST'));
+    return discoverBrowserControls(req, res, browserControlsMatch[1], service);
+  }
   const browserCloseMatch = pathname.match(/^\/v1\/sessions\/([^/]+)\/browser\/close$/);
   if (browserCloseMatch) {
     if (req.method !== 'POST') return json(res, 405, errorBody('METHOD_NOT_ALLOWED', 'browser close supports POST'));
@@ -300,7 +350,13 @@ export async function startService({ host = '127.0.0.1', port, capabilities, ses
   if (!LOOPBACK_HOSTS.has(host)) throw new Error('service host must be loopback');
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('service port must be an integer from 0 to 65535');
   if (store) {
-    for (const session of store.list('session')) sessionManager.restore(session);
+    for (const session of store.list('session')) {
+      const restored = sessionManager.restore(session);
+      if (restored.browser_backed === true && ['starting', 'ready', 'busy', 'closing'].includes(restored.state)) {
+        const failed = sessionManager.transition(restored.session_id, restored.revision, 'failed');
+        store.put('session', failed.session_id, failed);
+      }
+    }
     for (const job of store.list('job')) {
       const restored = jobManager.restore(job);
       if (restored.state !== job.state || restored.revision !== job.revision) store.put('job', restored.job_id, restored);
