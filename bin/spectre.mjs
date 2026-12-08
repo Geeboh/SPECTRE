@@ -6,10 +6,11 @@ import { dirname, resolve } from 'node:path';
 const args = process.argv.slice(2);
 const command = args.shift() || 'version';
 const mapping = { version: 'version', doctor: 'doctor', plan: 'plan', test: 'run', run: 'run' };
+const isStatus = command === 'status';
 const isDashboard = command === 'dashboard';
 const isDataCommand = command === 'backup' || command === 'restore';
 const action = mapping[command];
-if (!isDashboard && !isDataCommand && !action) {
+if (!isStatus && !isDashboard && !isDataCommand && !action) {
   console.error(`ERROR: unsupported spectre command ${command}`);
   process.exit(2);
 }
@@ -19,8 +20,8 @@ if (command === 'version') {
 }
 
 const bin = dirname(fileURLToPath(import.meta.url));
-const runner = resolve(bin, isDashboard ? 'spectre-dashboard.mjs' : isDataCommand ? 'spectre-data.mjs' : 'pw-smart.mjs');
-const forwardedArgs = isDashboard ? args : isDataCommand ? [command, ...args] : [action, ...args];
+const runner = resolve(bin, isStatus ? 'spectre-status.mjs' : isDashboard ? 'spectre-dashboard.mjs' : isDataCommand ? 'spectre-data.mjs' : 'pw-smart.mjs');
+const forwardedArgs = isDashboard || isStatus ? args : isDataCommand ? [command, ...args] : [action, ...args];
 if (isDashboard) {
   const child = spawn(process.execPath, [runner, ...forwardedArgs], { cwd: process.cwd(), stdio: 'inherit' });
   const stopChild = signal => child.kill(signal);
