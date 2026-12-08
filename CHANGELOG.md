@@ -1,3 +1,9 @@
+# Unreleased M0 safety maintenance
+
+- Require Node.js 24+ for the OMP extension. Node 20 and 22 remain on v2.0.3 until migration support exists.
+- Add pinned Playwright runtime, loopback service/session/job contracts, managed Chromium session preview and the `spectre_manage` OMP adapter.
+
+
 # v2.0.3 — Debug console inspection
 
 - Add `debug --lines N` to inspect the latest Playwright stdout/stderr capture.

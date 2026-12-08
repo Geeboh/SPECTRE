@@ -13,6 +13,17 @@ const browsers = ['chromium', 'firefox', 'webkit', 'all'] as const;
 // Playwright requires Node, so launch Node explicitly. A custom absolute path
 // can be supplied when OMP's PATH does not contain the desired Node runtime.
 const nodeRuntime = process.env.OMP_PLAYWRIGHT_NODE?.trim() || 'node';
+function runnerArgs(action: string, params: { profile?: string, browser?: string, workers?: number, base?: string, lines?: number, dryRun?: boolean, withDeps?: boolean }): string[] {
+  const args = [action === 'test' ? 'run' : action];
+  if (params.profile) args.push('--profile', params.profile);
+  if (params.browser) args.push('--browser', params.browser);
+  if (params.workers) args.push('--workers', String(params.workers));
+  if (params.base) args.push('--base', params.base);
+  if (params.lines) args.push('--lines', String(params.lines));
+  if (params.dryRun) args.push('--dry-run');
+  if (params.withDeps) args.push('--with-deps');
+  return args;
+}
 
 function execute(cwd: string, args: string[], signal?: AbortSignal): Promise<{ code: number, output: string }> {
   return new Promise((resolve) => {
@@ -37,8 +48,11 @@ function execute(cwd: string, args: string[], signal?: AbortSignal): Promise<{ c
           if (output.length > 16000) output = output.slice(-16000);
         });
       }
-      child.on('error', (err) => finish(1, `Could not launch Node runtime '${nodeRuntime}': ${err.message}\nEnsure Node.js 20+ is on PATH or set OMP_PLAYWRIGHT_NODE to its absolute path.\n`));
-      child.on('close', (code, exitSignal) => finish(code ?? 1, exitSignal ? `QA runner terminated by ${exitSignal}\n` : ''));
+      child.on('error', (err) => {
+        if (signal?.aborted || err.name === 'AbortError') finish(1, 'QA runner canceled by caller\n');
+        else finish(1, `Could not launch Node runtime '${nodeRuntime}': ${err.message}\nEnsure Node.js 24+ is on PATH or set OMP_PLAYWRIGHT_NODE to its absolute path.\n`);
+      });
+      child.on('close', (code, exitSignal) => finish(code ?? 1, signal?.aborted ? 'QA runner canceled by caller\n' : exitSignal ? `QA runner terminated by ${exitSignal}\n` : ''));
     } catch (err) {
       finish(1, `Could not launch QA runner: ${String(err)}\n`);
     }
@@ -67,14 +81,7 @@ export default function (pi: ExtensionAPI) {
       if (params.action === 'version') {
         return { content: [{ type: 'text', text: `Playwright Fast plugin v${PLUGIN_VERSION}; extension=${fileURLToPath(import.meta.url)}; runner=${script}; node=${nodeRuntime}` }], details: { pluginVersion: PLUGIN_VERSION } };
       }
-      const args = [params.action];
-      if (params.profile) args.push('--profile', params.profile);
-      if (params.browser) args.push('--browser', params.browser);
-      if (params.workers) args.push('--workers', String(params.workers));
-      if (params.base) args.push('--base', params.base);
-      if (params.lines) args.push('--lines', String(params.lines));
-      if (params.dryRun) args.push('--dry-run');
-      if (params.withDeps) args.push('--with-deps');
+      const args = runnerArgs(params.action, params);
       const result = await execute(ctx.cwd, args, signal);
       if (result.code !== 0) {
         // OMP treats a thrown error as a failed tool. Merely returning an
@@ -82,6 +89,26 @@ export default function (pi: ExtensionAPI) {
         throw new Error(`Playwright Fast QA '${params.action}' exited ${result.code}.\n${result.output}`);
       }
       return { content: [{ type: 'text', text: `Playwright Fast plugin v${PLUGIN_VERSION}\nExit: 0\n${result.output}` }], details: { exitCode: 0 } };
+    }
+  });
+  pi.registerTool({
+    name: 'spectre_manage',
+    label: 'SPECTRE management',
+    description: 'Run bounded SPECTRE version, doctor, or test operations through the existing Playwright runner.',
+    approval: 'exec',
+    parameters: z.object({
+      action: z.enum(['version', 'doctor', 'test']),
+      profile: z.enum(profiles).optional(),
+      browser: z.enum(browsers).optional(),
+      workers: z.number().int().min(1).max(32).optional(),
+      base: z.string().optional(),
+      dryRun: z.boolean().optional(),
+      withDeps: z.boolean().optional(),
+    }),
+    async execute(_id, params, signal, _onUpdate, ctx) {
+      const result = await execute(ctx.cwd, runnerArgs(params.action, params), signal);
+      if (result.code !== 0) throw new Error(`SPECTRE '${params.action}' exited ${result.code}.\n${result.output}`);
+      return { content: [{ type: 'text', text: result.output }], details: { exitCode: 0, operation: params.action } };
     }
   });
   pi.registerCommand('pw-fast', {

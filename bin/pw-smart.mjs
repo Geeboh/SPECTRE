@@ -1,7 +1,9 @@
 #!/usr/bin/env node
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, fsyncSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { cpus, freemem } from 'node:os';
-import { resolve, dirname, relative, extname } from 'node:path';
+import { resolve, relative } from 'node:path';
+import { createHash, randomUUID } from 'node:crypto';
+import { createCapabilityReport, createCommandResult } from '../src/contracts.mjs';
 import { spawnSync } from 'node:child_process';
 
 const RUNNER_VERSION = '2.0.3';
@@ -14,6 +16,106 @@ const validProfiles = ['quick', 'smoke', 'affected', 'failed', 'matrix', 'full']
 const browsers = ['chromium', 'firefox', 'webkit', 'all'];
 function die(s) { console.error(`ERROR: ${s}`); process.exit(2); }
 function shell(cmd, a, options = {}) { return spawnSync(cmd, a, { cwd: ROOT, encoding: 'utf8', maxBuffer: 32*1024*1024, ...options }); }
+function atomicWrite(file, content) {
+  const temp = `${file}.${process.pid}.${randomUUID()}.tmp`;
+  try {
+    const fd = openSync(temp, 'wx', 0o600);
+    try {
+      writeFileSync(fd, content);
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    renameSync(temp, file);
+  } catch (err) {
+    rmSync(temp, { force: true });
+    throw err;
+  }
+}
+function acquireRunLock() {
+  const lockPath = resolve(DIR, 'run.lock');
+  const waitBuffer = new Int32Array(new SharedArrayBuffer(4));
+  const deadline = Date.now() + 120000;
+  while (true) {
+    let owned = false;
+    try {
+      mkdirSync(lockPath);
+      owned = true;
+      atomicWrite(resolve(lockPath, 'owner.json'), JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() }));
+      return () => rmSync(lockPath, { recursive: true, force: true });
+    } catch (err) {
+      if (owned) {
+        rmSync(lockPath, { recursive: true, force: true });
+        throw err;
+      }
+      if (err?.code !== 'EEXIST') throw err;
+      if (Date.now() >= deadline) throw new Error('timed out waiting for the project run lock');
+      Atomics.wait(waitBuffer, 0, 0, 25);
+    }
+  }
+}
+function sha256(value) {
+  return createHash('sha256').update(value).digest('hex');
+}
+function reportSubprocessFailure(result, label) {
+  if (result.status === 0 && !result.error && !result.signal) return 0;
+  const detail = result.error?.message || (result.signal ? `terminated by ${result.signal}` : `exited with code ${result.status ?? 'unknown'}`);
+  console.error(`ERROR: ${label} failed: ${detail}`);
+  return 1;
+}
+const DEBUG_CHUNK_BYTES = 64 * 1024;
+const DEBUG_MAX_BYTES = 8 * 1024 * 1024;
+function readTail(file, lines) {
+  const fd = openSync(file, 'r');
+  try {
+    const size = Number(fstatSync(fd).size);
+    let position = size;
+    let total = 0;
+    let newlineCount = 0;
+    const chunks = [];
+    while (position > 0 && total < DEBUG_MAX_BYTES && newlineCount <= lines) {
+      const length = Math.min(DEBUG_CHUNK_BYTES, position, DEBUG_MAX_BYTES - total);
+      position -= length;
+      const chunk = Buffer.allocUnsafe(length);
+      readSync(fd, chunk, 0, length, position);
+      chunks.unshift(chunk);
+      total += length;
+      for (const byte of chunk) if (byte === 10) newlineCount++;
+    }
+    return Buffer.concat(chunks).toString('utf8').trimEnd().split('\n').slice(-lines).join('\n');
+  } finally {
+    closeSync(fd);
+  }
+}
+function clean(s) { return s.replaceAll('\\','/').replace(/^\.\//,''); }
+const git = (a) => shell('git', a);
+const filesFromDiff = (a) => { const r=git(a); return r.status===0?r.stdout.split('\0').map(clean).filter(Boolean):null; };
+function changed() {
+  const base = filesFromDiff(['diff','--name-only','-z','--diff-filter=ACDMRTUXB',`${opts.base}...HEAD`]);
+  if (base===null) return { files: [], uncertain: true, reason: `cannot compare ${opts.base}...HEAD` };
+  const unstaged = filesFromDiff(['diff','--name-only','-z']);
+  const staged = filesFromDiff(['diff','--cached','--name-only','-z']);
+  const unknown = filesFromDiff(['ls-files','--others','--exclude-standard','-z']);
+  if ([unstaged,staged,unknown].some(x=>x===null)) return { files: base, uncertain:true,reason:'git working tree incomplete' };
+  return { files: [...new Set([...base,...unstaged,...staged,...unknown])], uncertain:false,reason:'' };
+}
+function trackedTests() {
+  const out = git(['ls-files','--cached','--others','--exclude-standard','-z']);
+  if (out.status!==0) return [];
+  return out.stdout.split('\0').filter(x=>/\.spec\.[cm]?[jt]sx?$/.test(x) && existsSync(x));
+}
+function impacts() {
+  const delta = changed();
+  delta.files = delta.files.filter(f => !/(^|\/)(node_modules|\.playwright-fast|test-results|playwright-report|dist|build)\//.test(f));
+  const tests = trackedTests();
+  const direct = delta.files.filter(f => tests.includes(f));
+  if (delta.uncertain) return { selection: [], mode:'fallback-all', reason:delta.reason, files:delta.files, tests };
+  if (!delta.files.length) return { selection:[],mode:'fallback-all',reason:'no changed files; validation must not be silently skipped',files:[],tests };
+  if (delta.files.some(f => /(^|\/)(package(-lock)?\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|playwright\.config\.[^/]+|vite\.config\.[^/]+|next\.config\.[^/]+|webpack\.config\.[^/]+|tsconfig[^/]*|\.github\/workflows\/)/.test(f))) return { selection:[],mode:'fallback-all',reason:'global or build configuration changed',files:delta.files,tests };
+  if (delta.files.some(f => !tests.includes(f))) return { selection:[],mode:'fallback-all',reason:'application change has no complete trusted dependency closure',files:delta.files,tests };
+  return { selection:[...direct],mode:'selected',reason:'changed test files',files:delta.files,tests };
+}
+function runGitInfo() { const status=git(['rev-parse','--is-inside-work-tree']); return status.status===0; }
 for (let i=0;i<args.length;i++) {
   const x = args[i];
   if (['--profile','--browser','--workers','--base','--lines'].includes(x)) {
@@ -34,67 +136,31 @@ if (command === 'version') { console.log(`Playwright Fast runner v${RUNNER_VERSI
 if (command === 'debug') {
   const consolePath = resolve(DIR, 'last-run.console.log');
   if (!existsSync(consolePath)) die('no captured console output; run Playwright first');
-  const output = readFileSync(consolePath, 'utf8').trimEnd();
-  console.log(output ? output.split('\n').slice(-+opts.lines).join('\n') : '(no console output captured)');
+  const output = readTail(consolePath, +opts.lines);
+  console.log(output || '(no console output captured)');
   process.exit(0);
 }
 if (!packagePresent && command !== 'doctor') die('run from the web project root (package.json missing)');
-const pm = existsSync('bun.lock') || existsSync('bun.lockb') ? 'bun' : existsSync('pnpm-lock.yaml') ? 'pnpm' : existsSync('yarn.lock') ? 'yarn' : 'npm';
+const pm = existsSync('pnpm-lock.yaml') ? 'pnpm' : existsSync('yarn.lock') ? 'yarn' : existsSync('bun.lock') || existsSync('bun.lockb') ? 'bun' : 'npm';
 const pw = resolve(ROOT, 'node_modules/.bin/playwright');
 const hasPW = existsSync(pw);
 const hasConfig = ['ts','js','mts','mjs','cts','cjs'].some(s => existsSync(`playwright.config.${s}`));
 const cpu = cpus().length || 2;
 const mem = Math.max(1, Math.floor(freemem() / (1.5 * 1024**3)));
 const workers = opts.workers ? +opts.workers : Math.max(1, Math.min(4, Math.max(1, cpu-1), mem));
-const git = (a) => shell('git', a);
-const clean = (s) => s.replaceAll('\\','/').replace(/^\.\//,'');
-const read = (p) => { try { return readFileSync(p, 'utf8'); } catch { return ''; } };
-const knownExt = /\.(tsx?|jsx?|mjs|cjs|vue|svelte)$/;
-const testsPattern = /(^|\/)(tests?|e2e|specs?)(\/|$)|\.spec\.[cm]?[jt]sx?$/;
-const filesFromDiff = (a) => { const r=git(a); return r.status===0?r.stdout.split('\n').map(clean).filter(Boolean):null; };
-function changed() {
-  const base = filesFromDiff(['diff','--name-only','--diff-filter=ACMRTUXB',`${opts.base}...HEAD`]);
-  if (base===null) return { files: [], uncertain: true, reason: `cannot compare ${opts.base}...HEAD` };
-  const unstaged = filesFromDiff(['diff','--name-only']);
-  const staged = filesFromDiff(['diff','--cached','--name-only']);
-  const unknown = filesFromDiff(['ls-files','--others','--exclude-standard']);
-  if ([unstaged,staged,unknown].some(x=>x===null)) return { files: base, uncertain:true,reason:'git working tree incomplete' };
-  return { files: [...new Set([...base,...unstaged,...staged,...unknown])], uncertain:false,reason:'' };
-}
-function trackedTests() {
-  const out = git(['ls-files','--cached','--others','--exclude-standard']);
-  if (out.status!==0) return [];
-  return out.stdout.split('\n').filter(x=>/\.spec\.[cm]?[jt]sx?$/.test(x) && existsSync(x));
-}
-function impacts() {
-  const delta = changed();
-  delta.files = delta.files.filter(f => !/(^|\/)(node_modules|\.playwright-fast|test-results|playwright-report|dist|build)\//.test(f));
-  const tests = trackedTests();
-  const direct = delta.files.filter(f => tests.includes(f));
-  if (delta.uncertain) return { selection: [], mode:'fallback-all', reason:delta.reason, files:delta.files, tests };
-  if (!delta.files.length) return { selection:[],mode:'fallback-all',reason:'no changed files; validation must not be silently skipped',files:[],tests };
-  if (delta.files.some(f => /(^|\/)(package(-lock)?\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|playwright\.config\.[^/]+|vite\.config\.[^/]+|next\.config\.[^/]+|webpack\.config\.[^/]+|tsconfig[^/]*|\.github\/workflows\/)/.test(f))) return { selection:[],mode:'fallback-all',reason:'global or build configuration changed',files:delta.files,tests };
-  // Conservative direct imports: select a test only when changed file is a direct relative module dependency.
-  // Unknown transitive dependencies or changed application routes cause fallback-all, never false assurance.
-  const impacted = new Set(direct);
-  let uncertain = false;
-  for (const file of delta.files.filter(x=> !tests.includes(x))) {
-    if (!knownExt.test(file) || !existsSync(file)) { uncertain=true; continue; }
-    let mapped=false;
-    for (const test of tests) {
-      const source=read(test);
-      const rel=relative(dirname(resolve(test)), resolve(file)).replaceAll('\\','/');
-      const patterns=[rel,rel.replace(/\.[^.]+$/,''),rel.replace(/\/index\.[^.]+$/,'')];
-      if (patterns.some(p=>p && (source.includes(`'${p}'`) || source.includes(`"${p}"`) || source.includes(`'./${p}'`) || source.includes(`"./${p}"`)))) { impacted.add(test); mapped=true; }
-    }
-    if (!mapped) uncertain=true;
-  }
-  if (uncertain || !impacted.size) return { selection: [], mode:'fallback-all', reason:'application change cannot be proven covered by selected tests', files:delta.files,tests };
-  return { selection:[...impacted],mode:'selected',reason:'direct test modifications/imports',files:delta.files,tests };
-}
-function runGitInfo() { const status=git(['rev-parse','--is-inside-work-tree']); return status.status===0; }
+const capabilities = createCapabilityReport({
+  backend: 'pw-smart',
+  backendVersion: RUNNER_VERSION,
+  engine: opts.browser,
+  features: {
+    plan: { support: 'supported' },
+    setup: { support: 'supported' },
+    run: hasPW && hasConfig ? { support: 'supported' } : { support: 'unsupported', reason: 'Playwright package or config is unavailable' },
+    affected_selection: { support: 'partial', reason: 'Application dependency closure is not trusted; source changes use fallback-all' },
+  },
+});
 if (command==='doctor') {
-  console.log(JSON.stringify({ runnerVersion:RUNNER_VERSION, root: ROOT, packageJsonPresent:packagePresent, packageManager:pm, playwrightInstalled:hasPW, configPresent:hasConfig, git:runGitInfo(), cpu, availableMemoryGiB:+(freemem()/1024**3).toFixed(1), suggestedWorkers:workers },null,2)); process.exit(0);
+  console.log(JSON.stringify({ runnerVersion:RUNNER_VERSION, root: ROOT, packageJsonPresent:packagePresent, packageManager:pm, playwrightInstalled:hasPW, configPresent:hasConfig, git:runGitInfo(), cpu, availableMemoryGiB:+(freemem()/1024**3).toFixed(1), suggestedWorkers:workers, capabilities },null,2)); process.exit(0);
 }
 if (command==='setup') {
   const add = pm==='pnpm'?['pnpm',['add','-D','@playwright/test']]:pm==='yarn'?['yarn',['add','-D','@playwright/test']]:pm==='bun'?['bun',['add','-d','@playwright/test']]:['npm',['install','--save-dev','@playwright/test']];
@@ -102,9 +168,12 @@ if (command==='setup') {
   const setup = [...(!hasPW?[[add[0],...add[1]]]:[]),[pw,'install',...(opts.withDeps?['--with-deps']:[]),...engines]];
   console.log(`Setup plan: packageManager=${pm} browsers=${engines.join(',')} withDeps=${opts.withDeps}\n${JSON.stringify(setup)}`);
   if(opts.dryRun) process.exit(0);
-  if (!hasPW) { const r=shell(add[0],add[1],{stdio:'inherit'}); if(r.status!==0) process.exit(r.status||1); }
+  if (!hasPW) {
+    const r=shell(add[0],add[1],{stdio:'inherit'});
+    if (reportSubprocessFailure(r, 'Playwright dependency install')) process.exit(1);
+  }
   const r=shell(pw,['install',...(opts.withDeps?['--with-deps']:[]),...engines],{stdio:'inherit'});
-  process.exit(r.status||0);
+  process.exit(reportSubprocessFailure(r, 'Playwright browser install'));
 }
 if (!hasPW || !hasConfig) die('Playwright or config missing; run setup and configure playwright.config.* (v1 template available)');
 const impact=impacts();
@@ -121,34 +190,112 @@ const plan={ runnerVersion:RUNNER_VERSION, action:command, profile, browser:chos
 console.log(JSON.stringify(plan,null,2));
 if (command==='plan'||opts.dryRun) process.exit(0);
 mkdirSync(DIR,{recursive:true});
-const started=Date.now();
-const result=shell(pw,[...cli,'--reporter=json'],{ maxBuffer:64*1024*1024 });
-const consolePath=resolve(DIR,'last-run.console.log');
-const consoleOutput=[result.stdout ? `[stdout]\n${result.stdout}` : '', result.stderr ? `[stderr]\n${result.stderr}` : ''].filter(Boolean).join('\n');
-writeFileSync(consolePath, consoleOutput ? `${consoleOutput}\n` : '');
-let parsed=null;
-try { parsed=JSON.parse(result.stdout); } catch {}
-const emptySuite = parsed && (parsed.stats?.expected ?? 0) + (parsed.stats?.unexpected ?? 0) + (parsed.stats?.flaky ?? 0) + (parsed.stats?.skipped ?? 0) === 0;
-const entry={ timestamp:new Date().toISOString(), elapsedMs:Date.now()-started, exitCode:emptySuite ? 3 : (result.status??1), profile, browser:chosen, workers, changedFiles:impact.files, selectionMode:profile==='affected'?impact.mode:'profile', stats:parsed?.stats??null, console:relative(ROOT,consolePath) };
-if(parsed){
+let release;
+try {
+  release = acquireRunLock();
+} catch (err) {
+  console.error(`ERROR: Could not acquire project run lock: ${err.message}`);
+  process.exit(1);
+}
+let runExitCode=1;
+try {
+  const started=Date.now();
+  const result=shell(pw,[...cli,'--reporter=json'],{ maxBuffer:64*1024*1024 });
+  const runId=`${Date.now()}-${process.pid}-${randomUUID()}`;
+  const runDir=resolve(DIR,'runs',runId);
+  mkdirSync(runDir,{recursive:true});
+  const consoleData=[result.stdout ? `[stdout]\n${result.stdout}` : '', result.stderr ? `[stderr]\n${result.stderr}` : ''].filter(Boolean).join('\n');
+  const consoleText=consoleData ? `${consoleData}\n` : '';
+  const runConsolePath=resolve(runDir,'console.log');
+  const latestConsolePath=resolve(DIR,'last-run.console.log');
+  atomicWrite(runConsolePath, consoleText);
+  atomicWrite(latestConsolePath, consoleText);
+  let parsed=null;
+  try { parsed=JSON.parse(result.stdout); } catch {}
+  const stats=parsed && typeof parsed==='object' && !Array.isArray(parsed) ? parsed.stats : null;
+  const statNames=['expected','unexpected','flaky','skipped'];
+  let reportShapeValid=Boolean(stats && statNames.every(name => Number.isFinite(stats[name]) && stats[name]>=0) && Array.isArray(parsed.suites));
   const samples=[];
+  const resultStatuses=new Set(['passed','failed','timedOut','skipped','interrupted']);
   function visit(suite) {
-    for(const spec of suite.specs??[]) for(const test of spec.tests??[]) for(const r of test.results??[]) samples.push({id:`${spec.file??suite.file??''}:${spec.title}:${test.projectName}`, durationMs:r.duration??0,status:r.status??'unknown'});
-    for(const nested of suite.suites??[]) visit(nested);
+    if (!suite || typeof suite!=='object' || !Array.isArray(suite.specs??[]) || !Array.isArray(suite.suites??[])) {
+      reportShapeValid=false;
+      return;
+    }
+    for (const spec of suite.specs??[]) {
+      if (!spec || typeof spec!=='object' || !Array.isArray(spec.tests??[])) {
+        reportShapeValid=false;
+        continue;
+      }
+      for (const test of spec.tests??[]) {
+        if (!test || typeof test!=='object' || !Array.isArray(test.results??[])) {
+          reportShapeValid=false;
+          continue;
+        }
+        for (const r of test.results??[]) {
+          if (!r || typeof r!=='object' || !resultStatuses.has(r.status)) {
+            reportShapeValid=false;
+            continue;
+          }
+          samples.push({id:`${spec.file??suite.file??''}:${spec.title}:${test.projectName}`, durationMs:r.duration??0,status:r.status});
+        }
+      }
+    }
+    for (const nested of suite.suites??[]) visit(nested);
   }
-  for(const suite of parsed.suites??[]) visit(suite);
-  entry.samples=samples;
-}
-writeFileSync(resolve(DIR,'last-run.json'),JSON.stringify(entry,null,2));
-if(parsed) {
+  if (reportShapeValid) for (const suite of parsed.suites) visit(suite);
+  const reportInvalid=!reportShapeValid || (stats.expected>0 && samples.length===0);
+  const executed=samples.filter(sample => sample.status!=='skipped').length;
+  const noExecuted=!reportInvalid && executed===0;
+  runExitCode=reportInvalid ? 1 : noExecuted ? 3 : (result.status??1);
+  const outcome=reportInvalid ? 'infrastructure_error' : noExecuted ? 'inconclusive' : runExitCode===0 ? 'passed' : 'failed';
+  const reportText=parsed===null ? null : JSON.stringify(parsed,null,2);
+  const reportData=reportText===null ? null : `${reportText}\n`;
+  const reportPath=reportData===null ? null : resolve(runDir,'report.json');
+  if (reportData!==null) atomicWrite(reportPath, reportData);
+  const manifestPath=resolve(runDir,'manifest.json');
+  const entry={ runId, timestamp:new Date().toISOString(), elapsedMs:Date.now()-started, exitCode:runExitCode, status:outcome, profile, browser:chosen, workers, changedFiles:impact.files, selectionMode:profile==='affected'?impact.mode:'profile', stats:stats??null, samples, console:relative(ROOT,runConsolePath), latestConsole:relative(ROOT,latestConsolePath), report:reportPath ? relative(ROOT,reportPath) : null, manifest:relative(ROOT,manifestPath) };
+  const validationStatus=outcome==='passed'?'passed':outcome==='inconclusive'?'inconclusive':'failed';
+  const operationStatus=outcome==='passed'?'completed':outcome;
+  const contract=createCommandResult({
+    runId,
+    operation:'test',
+    operationStatus,
+    durationMs:Date.now()-started,
+    validation:{
+      status:validationStatus,
+      complete_report:!reportInvalid,
+      executed,
+      passed:samples.filter(sample=>sample.status==='passed').length,
+      failed:samples.filter(sample=>['failed','timedOut','interrupted'].includes(sample.status)).length,
+      skipped:samples.filter(sample=>sample.status==='skipped').length,
+      flaky:stats?.flaky??0,
+      selected_scope:profile==='affected'?impact.mode:'profile',
+      engine:chosen,
+    },
+    evidenceRefs:[entry.console,entry.report,entry.manifest].filter(Boolean),
+    error:reportInvalid ? { code:'REPORT_INVALID', message:'Playwright produced an invalid or incomplete JSON report', recoverable:false } : noExecuted ? { code:'NO_EXECUTED_TESTS', message:'Playwright reported no executed tests', recoverable:false } : undefined,
+    backend:'pw-smart',
+    engineVersion:RUNNER_VERSION,
+  });
+  entry.contract=contract;
+  atomicWrite(manifestPath, JSON.stringify({ runId, status:outcome, console:entry.console, report:entry.report, sha256:{ console:sha256(consoleText), report:reportData===null ? null : sha256(reportData) } },null,2)+'\n');
   const historyPath=resolve(DIR,'history.json');
-  let history=[]; try { history=JSON.parse(read(historyPath)); if(!Array.isArray(history)) history=[]; } catch {}
-  history.push(entry); writeFileSync(historyPath, JSON.stringify(history.slice(-100),null,2));
-  console.log(JSON.stringify({ exitCode:entry.exitCode,elapsedMs:entry.elapsedMs, stats:entry.stats, failing:entry.samples?.filter(x=>x.status!=='passed').slice(0,15), evidence:'.playwright-fast/last-run.json', console:entry.console },null,2));
-} else {
-  const diagnostic = [result.error?.message, result.stderr, result.stdout].filter(Boolean).join('\n') || 'No output from Playwright process';
-  console.error('Non-JSON Playwright result or infrastructure error:', diagnostic.slice(-6000));
-  console.error(`Console output: ${entry.console}`);
+  let history=[];
+  if (existsSync(historyPath)) {
+    history=JSON.parse(readFileSync(historyPath,'utf8'));
+    if (!Array.isArray(history)) throw new Error('history.json is not an array');
+  }
+  history.push(entry);
+  atomicWrite(historyPath, JSON.stringify(history.slice(-100),null,2)+'\n');
+  atomicWrite(resolve(DIR,'last-run.json'),JSON.stringify(entry,null,2)+'\n');
+  if (reportInvalid) console.error('ERROR: Playwright produced an invalid or incomplete JSON report');
+  else if (noExecuted) console.error('ERROR: Playwright reported no executed tests; not a passing validation');
+  console.log(JSON.stringify({ runId, exitCode:entry.exitCode, status:entry.status, elapsedMs:entry.elapsedMs, stats:entry.stats, failing:entry.samples.filter(x=>x.status!=='passed').slice(0,15), evidence:'.playwright-fast/last-run.json', console:entry.console, latestConsole:entry.latestConsole, manifest:entry.manifest, contract },null,2));
+} catch (err) {
+  console.error(`ERROR: Playwright run failed: ${err.message}`);
+  runExitCode=1;
+} finally {
+  release();
 }
-if (emptySuite) console.error('ERROR: Playwright reported zero tests; not a passing validation');
-process.exit(entry.exitCode);
+process.exit(runExitCode);

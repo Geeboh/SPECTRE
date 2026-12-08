@@ -2,7 +2,7 @@
 
 > **v2.0.3 release:** Adds debug console capture and bounded inspection alongside the existing version fingerprinting and diagnostics.
 
-A reusable OMP plugin bundling a discoverable skill, slash command, model-callable browser QA tool, and smart CLI. v2 upgrades the earlier standalone v1 skill. No Python dependency.
+A reusable OMP plugin bundling a discoverable skill, slash command, model-callable browser QA tool, and smart CLI. v2 upgrades the earlier standalone v1 skill. No Python dependency. The v3 core preview adds a pinned Playwright runtime; browser binaries remain an explicit setup step.
 
 ## Upgrade and verify loaded plugin (important)
 
@@ -29,8 +29,9 @@ Relinking the same package name with `omp plugin link "$PWD"` updates its global
 
 v2.0.3 explicitly starts `node` (never `process.execPath`) for the CLI runner,
 reports failed subprocesses as failed tools, and safely formats subprocess errors.
-Node.js 20+ must be on PATH inside the OMP environment. If it is installed somewhere
-else, set `OMP_PLAYWRIGHT_NODE=/absolute/path/to/node` **before starting OMP**.
+The current OMP extension requires Node.js 24+; Node 20 and 22 users must keep v2.0.3
+until a migration-compatible extension path is available. If Node.js 24+ is installed
+somewhere else, set `OMP_PLAYWRIGHT_NODE=/absolute/path/to/node` **before starting OMP**.
 
 Verification in the target web project, in a **new OMP process**:
 
@@ -58,9 +59,9 @@ steps before retrying the plan.
 
 From the plugin root, run `npm test`. The test suite uses a fake Playwright CLI
 and validates doctor, affected planning, run summaries, zero-test rejection, all-browser setup,
-version identity, plugin inventory diagnostics and extension tool registration/Node launching/error propagation. The TypeScript
-extension integration test runs on Node 22+; on Node 20 it is skipped, while the
-CLI tests still run. These tests do **not** download browsers or launch a real OMP
+version identity, plugin inventory diagnostics, extension tool registration, Node launching, error propagation and cancellation. The
+extension integration test requires Node 24+, matching the current extension contract. Node 20 and 22 are not advertised runtimes for this patched line. These
+tests do **not** download browsers or launch a real OMP
 session; a live OMP integration and all three browser engines still need
 verification in the actual project.
 
@@ -125,6 +126,12 @@ node /path/to/omp-playwright-fast-v2/bin/pw-smart.mjs debug --lines 80
 ## Important operational constraints
 
 - Playwright browser binaries require an internet connection for first-time download; Linux shared libraries may need `--with-deps`.
+
+The v3 managed browser session preview requires the pinned `playwright` package and an explicitly installed browser binary. Install Chromium only when authorized:
+
+```bash
+npx playwright install chromium
+```
 - No automatic dev-server discovery or startup beyond your existing `playwright.config.*` `webServer` setting.
 - Tests must avoid sharing mutable accounts/data across parallel workers; prefer deterministic fixtures, per-worker resources and API setup.
 - A malicious or untrusted plugin executes in the OMP host process. Audit before enabling. Tool permission is `exec`; commands are explicit.

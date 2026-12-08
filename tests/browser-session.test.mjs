@@ -1,0 +1,139 @@
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import { test } from 'node:test';
+import { BrowserSessionManager } from '../src/browser-session.mjs';
+
+async function fixtureServer() {
+  const server = http.createServer((req, res) => {
+    if (req.url === '/api/data') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end('{"ready":true}');
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'set-cookie': ['session_id=secret-value; HttpOnly; SameSite=Lax'] });
+    res.end('<title>SPECTRE browser fixture</title><style>main{display:block;color:rgb(255, 0, 0);width:100px;height:20px}</style><script>localStorage.setItem("token","secret-value");console.error("page text is untrusted")</script><img src="/api/data"><main>ready</main>');
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  const url = `http://127.0.0.1:${address.port}/`;
+  return { server, url, origin: new URL(url).origin };
+}
+
+test('M2 browser session opens, inspects, and closes an allowlisted Chromium page', async () => {
+  const fixture = await fixtureServer();
+  const manager = new BrowserSessionManager();
+  try {
+    const session = await manager.open({ engine: 'chromium', url: fixture.url, allowedOrigins: [fixture.origin] });
+    assert.match(session.session_id, /^bs_/);
+    assert.equal(session.state, 'ready');
+    assert.equal(session.engine, 'chromium');
+    const inspection = await manager.inspect(session.session_id);
+    assert.equal(inspection.url, fixture.url);
+    assert.equal(inspection.title, 'SPECTRE browser fixture');
+    assert.equal(Object.hasOwn(inspection, 'body'), false);
+    const closed = await manager.close(session.session_id);
+    assert.equal(closed.state, 'closed');
+  } finally {
+    await fixture.server.close();
+  }
+});
+
+test('M2 browser session returns bounded DOM and console metadata', async () => {
+  const fixture = await fixtureServer();
+  const manager = new BrowserSessionManager();
+  try {
+    const session = await manager.open({ engine: 'chromium', url: fixture.url, allowedOrigins: [fixture.origin] });
+    const dom = await manager.inspect(session.session_id, 'dom');
+    assert.equal(dom.body_text, 'ready');
+    const consoleData = await manager.inspect(session.session_id, 'console');
+    assert.ok(consoleData.messages.some(message => message.text.includes('page text is untrusted')));
+    await assert.rejects(() => manager.inspect(session.session_id, 'unknown'), error => error.code === 'UNSUPPORTED_INSPECTION');
+    await manager.close(session.session_id);
+  } finally {
+    await fixture.server.close();
+  }
+});
+
+test('M2 browser session returns request and response metadata without bodies', async () => {
+  const fixture = await fixtureServer();
+  const manager = new BrowserSessionManager();
+  try {
+    const session = await manager.open({ engine: 'chromium', url: fixture.url, allowedOrigins: [fixture.origin] });
+    const network = await manager.inspect(session.session_id, 'network');
+    assert.ok(network.events.some(event => event.kind === 'request' && event.url.endsWith('/api/data')));
+    const response = network.events.find(event => event.kind === 'response' && event.url.endsWith('/api/data'));
+    assert.equal(response.status, 200);
+    assert.equal(Object.hasOwn(response, 'body'), false);
+    await manager.close(session.session_id);
+  } finally {
+    await fixture.server.close();
+  }
+});
+
+test('M2 browser session returns bounded accessibility metadata', async () => {
+  const fixture = await fixtureServer();
+  const manager = new BrowserSessionManager();
+  try {
+    const session = await manager.open({ engine: 'chromium', url: fixture.url, allowedOrigins: [fixture.origin] });
+    const accessibility = await manager.inspect(session.session_id, 'a11y');
+    assert.match(accessibility.snapshot, /main/);
+    assert.ok(accessibility.snapshot.length <= 4096);
+    await manager.close(session.session_id);
+  } finally {
+    await fixture.server.close();
+  }
+});
+
+test('M2 browser session rejects an origin outside the allowlist', async () => {
+  const manager = new BrowserSessionManager();
+  await assert.rejects(() => manager.open({ engine: 'chromium', url: 'http://127.0.0.1:1/', allowedOrigins: [] }), error => error.code === 'UNTRUSTED_ORIGIN');
+});
+
+test('M2 browser session returns bounded computed CSS and layout metadata', async () => {
+  const fixture = await fixtureServer();
+  const manager = new BrowserSessionManager();
+  try {
+    const session = await manager.open({ engine: 'chromium', url: fixture.url, allowedOrigins: [fixture.origin] });
+    const css = await manager.inspect(session.session_id, 'css', { selector: 'main' });
+    assert.equal(css.computed.display, 'block');
+    assert.equal(css.computed.color, 'rgb(255, 0, 0)');
+    assert.equal(css.box.width, 100);
+    assert.equal(css.box.height, 20);
+    assert.equal(Object.hasOwn(css, 'html'), false);
+    await manager.close(session.session_id);
+  } finally {
+    await fixture.server.close();
+  }
+});
+
+test('M2 browser session returns storage metadata without values', async () => {
+  const fixture = await fixtureServer();
+  const manager = new BrowserSessionManager();
+  try {
+    const session = await manager.open({ engine: 'chromium', url: fixture.url, allowedOrigins: [fixture.origin] });
+    const storage = await manager.inspect(session.session_id, 'storage');
+    assert.ok(storage.cookies.some(cookie => cookie.name === 'session_id'));
+    assert.ok(storage.origins.some(origin => origin.keys.includes('token')));
+    assert.equal(Object.hasOwn(storage.cookies[0], 'value'), false);
+    assert.equal(Object.hasOwn(storage.origins[0], 'values'), false);
+    await manager.close(session.session_id);
+  } finally {
+    await fixture.server.close();
+  }
+});
+
+test('M2 browser session returns bounded navigation timing metadata', async () => {
+  const fixture = await fixtureServer();
+  const manager = new BrowserSessionManager();
+  try {
+    const session = await manager.open({ engine: 'chromium', url: fixture.url, allowedOrigins: [fixture.origin] });
+    const performance = await manager.inspect(session.session_id, 'performance');
+    assert.equal(performance.navigation.type, 'navigate');
+    assert.ok(performance.navigation.duration_ms >= 0);
+    assert.ok(performance.navigation.dom_content_loaded_ms >= 0);
+    assert.equal(Object.hasOwn(performance, 'entries'), false);
+    await manager.close(session.session_id);
+  } finally {
+    await fixture.server.close();
+  }
+});

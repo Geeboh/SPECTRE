@@ -1,0 +1,98 @@
+import { randomUUID } from 'node:crypto';
+
+function jobError(code, message) {
+  const error = new Error(message);
+  error.code = code;
+  return error;
+}
+
+function copy(job) {
+  return { ...job, payload: job.payload && typeof job.payload === 'object' ? structuredClone(job.payload) : job.payload, result: job.result && typeof job.result === 'object' ? structuredClone(job.result) : job.result };
+}
+
+function requiredText(value, field) {
+  if (typeof value !== 'string' || value.trim() === '') throw jobError('INVALID_JOB', `${field} is required`);
+  return value;
+}
+
+export class JobManager {
+  #jobs = new Map();
+  #maxQueued;
+  #maxRunning;
+
+  constructor({ maxQueued = 64, maxRunning = 1 } = {}) {
+    if (!Number.isInteger(maxQueued) || maxQueued < 1) throw jobError('INVALID_JOB_LIMIT', 'maxQueued must be positive');
+    if (!Number.isInteger(maxRunning) || maxRunning < 1) throw jobError('INVALID_JOB_LIMIT', 'maxRunning must be positive');
+    this.#maxQueued = maxQueued;
+    this.#maxRunning = maxRunning;
+  }
+
+  submit({ projectId, type, payload = null } = {}) {
+    requiredText(projectId, 'projectId');
+    requiredText(type, 'type');
+    if (this.list().filter(job => job.state === 'queued').length >= this.#maxQueued) throw jobError('QUEUE_FULL', 'job queue is full');
+    const job = {
+      job_id: `j_${randomUUID()}`,
+      project_id: projectId,
+      type,
+      payload,
+      state: 'queued',
+      revision: 0,
+      created_at: new Date().toISOString(),
+      cancel_reason: null,
+      result: null,
+    };
+    this.#jobs.set(job.job_id, job);
+    return copy(job);
+  }
+  restore(job) {
+    if (!job || typeof job !== 'object' || typeof job.job_id !== 'string' || typeof job.project_id !== 'string' || !['queued', 'running', 'completed', 'failed', 'canceled'].includes(job.state) || !Number.isInteger(job.revision) || job.revision < 0) throw jobError('INVALID_JOB', 'stored job is invalid');
+    if (this.#jobs.has(job.job_id)) return this.get(job.job_id);
+    this.#jobs.set(job.job_id, copy(job));
+    return copy(job);
+  }
+
+  get(jobId) {
+    const job = this.#jobs.get(jobId);
+    if (!job) throw jobError('JOB_NOT_FOUND', `job ${jobId} was not found`);
+    return copy(job);
+  }
+
+  list() {
+    return [...this.#jobs.values()].map(copy);
+  }
+
+  startNext() {
+    const running = [...this.#jobs.values()].filter(job => job.state === 'running').length;
+    if (running >= this.#maxRunning) return null;
+    const next = [...this.#jobs.values()].find(job => job.state === 'queued');
+    if (!next) return null;
+    const started = { ...next, state: 'running', revision: next.revision + 1 };
+    this.#jobs.set(next.job_id, started);
+    return copy(started);
+  }
+
+  complete(jobId, expectedRevision, result) {
+    const job = this.#current(jobId, expectedRevision);
+    if (job.state !== 'running') throw jobError('INVALID_JOB_TRANSITION', `${job.state} cannot complete`);
+    const completed = { ...job, state: 'completed', revision: job.revision + 1, result };
+    this.#jobs.set(jobId, completed);
+    return copy(completed);
+  }
+
+  cancel(jobId, expectedRevision, reason = 'user') {
+    const job = this.#current(jobId, expectedRevision);
+    if (job.state === 'canceled') return copy(job);
+    if (!['queued', 'running'].includes(job.state)) throw jobError('INVALID_JOB_TRANSITION', `${job.state} cannot cancel`);
+    const canceled = { ...job, state: 'canceled', revision: job.revision + 1, cancel_reason: reason };
+    this.#jobs.set(jobId, canceled);
+    return copy(canceled);
+  }
+
+  #current(jobId, expectedRevision) {
+    const job = this.#jobs.get(jobId);
+    if (!job) throw jobError('JOB_NOT_FOUND', `job ${jobId} was not found`);
+    if (!Number.isInteger(expectedRevision) || expectedRevision !== job.revision) throw jobError('STALE_JOB_REVISION', `job ${jobId} revision is ${job.revision}`);
+    return job;
+  }
+}
