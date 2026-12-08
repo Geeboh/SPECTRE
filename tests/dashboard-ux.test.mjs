@@ -18,6 +18,8 @@ test('M4 dashboard UX navigates overview, drilldowns, settings, and live session
     const context = await browser.newContext({ extraHTTPHeaders: { authorization: 'Bearer ux-token', 'x-spectre-role': 'administrator' } });
     const page = await context.newPage();
     await page.goto(`${dashboard.url}/`);
+    assert.equal(await page.locator('#login').isVisible(), true);
+    assert.equal(await page.locator('#app').isVisible(), false);
     await page.getByLabel('Token').fill('ux-token');
     await page.getByLabel('Role').selectOption('administrator');
     await page.getByRole('button', { name: 'Connect' }).click();

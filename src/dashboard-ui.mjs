@@ -7,6 +7,7 @@ export const DASHBOARD_HTML = String.raw`<!doctype html>
 <style>
 :root { color-scheme: dark; font-family: system-ui, sans-serif; background:#0f172a; color:#e2e8f0; }
 * { box-sizing:border-box; }
+[hidden] { display:none !important; }
 body { margin:0; min-height:100vh; background:#0f172a; }
 button, input, select { font:inherit; }
 button { cursor:pointer; }
