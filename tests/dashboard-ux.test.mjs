@@ -1,0 +1,55 @@
+import assert from 'node:assert/strict';
+import { chromium } from 'playwright';
+import { test } from 'node:test';
+import { startDashboard } from '../src/dashboard.mjs';
+
+test('M4 dashboard UX navigates overview, drilldowns, settings, and live session metadata', async () => {
+  const dashboard = await startDashboard({
+    host: '127.0.0.1',
+    port: 0,
+    token: 'ux-token',
+    settings: { theme: 'system', retention_days: 30, max_concurrent_jobs: 2 },
+    sessions: () => [{ session_id: 's_ux', state: 'ready', browser_engine: 'chromium', url: 'http://127.0.0.1:3000/' }],
+    runs: () => [{ job_id: 'j_ux', state: 'queued', revision: 0, result: null }],
+    evidence: () => ({ evidence_id: 'ev_ux', kind: 'console', summary: 'bounded evidence' }),
+  });
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const context = await browser.newContext({ extraHTTPHeaders: { authorization: 'Bearer ux-token', 'x-spectre-role': 'administrator' } });
+    const page = await context.newPage();
+    await page.goto(`${dashboard.url}/`);
+    await page.getByLabel('Token').fill('ux-token');
+    await page.getByLabel('Role').selectOption('administrator');
+    await page.getByRole('button', { name: 'Connect' }).click();
+    await assertEventually(page, () => page.getByRole('heading', { name: 'Overview' }).isVisible());
+
+    await page.getByRole('button', { name: 'Sessions' }).click();
+    await assertEventually(page, () => page.getByText('s_ux').isVisible());
+    await page.getByText('s_ux').click();
+    await assertEventually(page, () => page.getByRole('heading', { name: 'Live session metadata' }).isVisible());
+    assert.match(await page.locator('#session-detail').textContent(), /127\.0\.0\.1/);
+
+    await page.getByRole('button', { name: 'Runs & audits' }).click();
+    await assertEventually(page, () => page.getByText('j_ux').isVisible());
+    await page.getByText('j_ux').click();
+    await assertEventually(page, () => page.getByRole('heading', { name: 'Run drilldown' }).isVisible());
+
+    await page.getByRole('button', { name: 'Settings' }).click();
+    await page.getByLabel('Retention days').fill('7');
+    await page.getByRole('button', { name: 'Save settings' }).click();
+    await assertEventually(page, () => page.getByText(/Saved at/).isVisible());
+    await context.close();
+  } finally {
+    await browser.close();
+    await dashboard.stop();
+  }
+});
+
+async function assertEventually(page, check) {
+  const deadline = Date.now() + 3000;
+  while (Date.now() < deadline) {
+    if (await check()) return;
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+  assert.fail('dashboard condition did not become true');
+}

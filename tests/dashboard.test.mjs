@@ -113,3 +113,37 @@ test('M4 dashboard streams authenticated events after a cursor', async () => {
     await dashboard.stop();
   }
 });
+
+test('M4 dashboard serves drilldowns and administrator settings', async () => {
+  const dashboard = await startDashboard({
+    host: '127.0.0.1',
+    port: 0,
+    token: 'test-token',
+    settings: { theme: 'system', retention_days: 30 },
+    evidence: () => ({ evidence_id: 'ev_1', kind: 'console', summary: 'one error' }),
+    sessions: () => [{ session_id: 's_1', state: 'ready', url: 'http://127.0.0.1:3000/' }],
+    runs: () => [{ run_id: 'r_1', status: 'failed', evidence_refs: ['ev_1'] }],
+  });
+  try {
+    const headers = { authorization: 'Bearer test-token' };
+    const session = await fetch(`${dashboard.url}/v1/sessions/s_1`, { headers });
+    assert.equal(session.status, 200);
+    assert.equal((await session.json()).session_id, 's_1');
+    const run = await fetch(`${dashboard.url}/v1/runs/r_1`, { headers });
+    assert.equal(run.status, 200);
+    assert.equal((await run.json()).run_id, 'r_1');
+    const evidence = await fetch(`${dashboard.url}/v1/evidence/ev_1`, { headers });
+    assert.equal(evidence.status, 200);
+    assert.equal((await evidence.json()).kind, 'console');
+    const settings = await fetch(`${dashboard.url}/v1/settings`, { headers });
+    assert.equal(settings.status, 200);
+    assert.equal((await settings.json()).retention_days, 30);
+    const denied = await fetch(`${dashboard.url}/v1/settings`, { method: 'PATCH', headers: { ...headers, 'x-spectre-role': 'viewer', 'content-type': 'application/json' }, body: JSON.stringify({ retention_days: 7 }) });
+    assert.equal(denied.status, 403);
+    const updated = await fetch(`${dashboard.url}/v1/settings`, { method: 'PATCH', headers: { ...headers, 'x-spectre-role': 'administrator', 'content-type': 'application/json' }, body: JSON.stringify({ retention_days: 7 }) });
+    assert.equal(updated.status, 200);
+    assert.equal((await updated.json()).retention_days, 7);
+  } finally {
+    await dashboard.stop();
+  }
+});
