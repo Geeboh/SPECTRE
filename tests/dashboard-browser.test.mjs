@@ -3,20 +3,23 @@ import { chromium } from 'playwright';
 import { test } from 'node:test';
 import { startDashboard } from '../src/dashboard.mjs';
 
-test('M4 real Chromium LAN surface enforces auth and roles', async () => {
+test('M4 real Chromium LAN surface serves login shell and enforces auth and roles', async () => {
   const dashboard = await startDashboard({ port: 0, token: 'browser-e2e-token' });
   const browser = await chromium.launch({ headless: true });
   try {
     const unauthenticatedContext = await browser.newContext();
     const unauthenticatedPage = await unauthenticatedContext.newPage();
-    const denied = await unauthenticatedPage.goto(`${dashboard.url}/`);
+    const shell = await unauthenticatedPage.goto(`${dashboard.url}/`);
+    assert.equal(shell.status(), 200);
+    assert.match(await unauthenticatedPage.title(), /SPECTRE dashboard/);
+    const denied = await unauthenticatedPage.goto(`${dashboard.url}/v1/health`);
     assert.equal(denied.status(), 401);
     await unauthenticatedContext.close();
 
     const viewerContext = await browser.newContext({ extraHTTPHeaders: { authorization: 'Bearer browser-e2e-token', 'x-spectre-role': 'viewer' } });
     const viewerPage = await viewerContext.newPage();
-    const shell = await viewerPage.goto(`${dashboard.url}/`);
-    assert.equal(shell.status(), 200);
+    const authenticatedShell = await viewerPage.goto(`${dashboard.url}/`);
+    assert.equal(authenticatedShell.status(), 200);
     assert.match(await viewerPage.title(), /SPECTRE dashboard/);
     const health = await viewerPage.goto(`${dashboard.url}/v1/health`);
     assert.equal(health.status(), 200);

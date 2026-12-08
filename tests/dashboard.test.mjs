@@ -2,12 +2,15 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { discoverLanHost, startDashboard } from '../src/dashboard.mjs';
 
-test('M4 dashboard requires auth before serving shell or health', async () => {
+test('M4 dashboard serves login shell before auth and protects API routes', async () => {
   const dashboard = await startDashboard({ host: '127.0.0.1', port: 0, token: 'test-token' });
   try {
     const unauthenticated = await fetch(`${dashboard.url}/`);
-    assert.equal(unauthenticated.status, 401);
-    assert.equal((await unauthenticated.text()).includes('project'), false);
+    assert.equal(unauthenticated.status, 200);
+    assert.match(await unauthenticated.text(), /SPECTRE dashboard/);
+
+    const unauthenticatedHealth = await fetch(`${dashboard.url}/v1/health`);
+    assert.equal(unauthenticatedHealth.status, 401);
 
     const authenticated = await fetch(`${dashboard.url}/`, { headers: { authorization: 'Bearer test-token' } });
     assert.equal(authenticated.status, 200);

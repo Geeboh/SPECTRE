@@ -71,11 +71,11 @@ export async function startDashboard({ host = discoverLanHost(), port = DEFAULT_
     return event;
   };
   const server = http.createServer((req, res) => {
-    if (!authorized(req, token)) {
+    const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
+    if (pathname !== '/' && !authorized(req, token)) {
       res.writeHead(401, { 'cache-control': 'no-store', 'content-type': 'application/json; charset=utf-8', 'www-authenticate': 'Bearer' });
       return res.end(JSON.stringify({ schema_version: '1.0', error: { code: 'AUTH_REQUIRED', message: 'authentication required' }, truncated: false }));
     }
-    const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
     if (req.method !== 'GET' && !(pathname === '/v1/settings' && req.method === 'PATCH')) return json(res, 405, { schema_version: '1.0', error: { code: 'METHOD_NOT_ALLOWED', message: 'method is not supported' }, truncated: false });
     if (pathname === '/') {
       const dashboardHtml = DASHBOARD_HTML.replaceAll('__SPECTRE_NONCE__', uiNonce);
