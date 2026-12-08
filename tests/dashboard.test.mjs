@@ -1,9 +1,13 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { discoverLanHost, startDashboard } from '../src/dashboard.mjs';
+import { createDashboardConfig, createDashboardCredential, credentialForDashboardToken, readDashboardConfig, writeDashboardConfig } from '../src/dashboard-auth.mjs';
+
+const dashboardCredential = (id, role, token) => createDashboardCredential({ id, role, token });
+const testCredentials = [dashboardCredential('test-admin', 'administrator', 'test-token')];
 
 test('M4 dashboard serves login shell before auth and protects API routes', async () => {
-  const dashboard = await startDashboard({ host: '127.0.0.1', port: 0, token: 'test-token' });
+  const dashboard = await startDashboard({ host: '127.0.0.1', port: 0, credentials: testCredentials });
   try {
     const unauthenticated = await fetch(`${dashboard.url}/`);
     assert.equal(unauthenticated.status, 200);
@@ -11,6 +15,8 @@ test('M4 dashboard serves login shell before auth and protects API routes', asyn
 
     const unauthenticatedHealth = await fetch(`${dashboard.url}/v1/health`);
     assert.equal(unauthenticatedHealth.status, 401);
+    const invalidToken = await fetch(`${dashboard.url}/v1/health`, { headers: { authorization: 'Bearer invalid-token' } });
+    assert.equal(invalidToken.status, 401);
 
     const authenticated = await fetch(`${dashboard.url}/`, { headers: { authorization: 'Bearer test-token' } });
     assert.equal(authenticated.status, 200);
@@ -25,16 +31,23 @@ test('M4 dashboard serves login shell before auth and protects API routes', asyn
 });
 
 test('M4 dashboard enforces roles and private interface binding', async () => {
-  const dashboard = await startDashboard({ host: '127.0.0.1', port: 0, token: 'test-token' });
+  const credentials = [dashboardCredential('viewer', 'viewer', 'viewer-token'), dashboardCredential('admin', 'administrator', 'admin-token'), { ...dashboardCredential('disabled', 'operator', 'disabled-token'), enabled: false }];
+  const dashboard = await startDashboard({ port: 0, credentials });
   try {
-    const viewer = await fetch(`${dashboard.url}/v1/admin`, { headers: { authorization: 'Bearer test-token', 'x-spectre-role': 'viewer' } });
+    assert.equal(dashboard.host, '127.0.0.1');
+    const viewer = await fetch(`${dashboard.url}/v1/admin`, { headers: { authorization: 'Bearer viewer-token', 'x-spectre-role': 'administrator' } });
     assert.equal(viewer.status, 403);
-    const admin = await fetch(`${dashboard.url}/v1/admin`, { headers: { authorization: 'Bearer test-token', 'x-spectre-role': 'administrator' } });
+    const viewerMe = await fetch(`${dashboard.url}/v1/me`, { headers: { authorization: 'Bearer viewer-token', 'x-spectre-role': 'administrator' } });
+    assert.deepEqual(await viewerMe.json(), { schema_version: '1.0', credential_id: 'viewer', role: 'viewer' });
+    const disabled = await fetch(`${dashboard.url}/v1/health`, { headers: { authorization: 'Bearer disabled-token' } });
+    assert.equal(disabled.status, 401);
+    const admin = await fetch(`${dashboard.url}/v1/admin`, { headers: { authorization: 'Bearer admin-token', 'x-spectre-role': 'viewer' } });
     assert.equal(admin.status, 200);
+    assert.equal((await admin.json()).role, 'administrator');
   } finally {
     await dashboard.stop();
   }
-  await assert.rejects(() => startDashboard({ host: '0.0.0.0', port: 0, token: 'test-token' }), /private|loopback/i);
+  await assert.rejects(() => startDashboard({ host: '0.0.0.0', port: 0, credentials: testCredentials }), /private|loopback/i);
   assert.match(discoverLanHost(), /^\d+\.\d+\.\d+\.\d+$/);
 });
 
@@ -42,7 +55,7 @@ test('M4 dashboard serves bounded session and job overview metadata', async () =
   const dashboard = await startDashboard({
     host: '127.0.0.1',
     port: 0,
-    token: 'test-token',
+    credentials: testCredentials,
     overview: () => ({ sessions: [{ session_id: 's_1', state: 'ready' }], jobs: [{ job_id: 'j_1', state: 'queued' }] }),
   });
   try {
@@ -64,7 +77,7 @@ test('M4 dashboard overview reads live session and job managers', async () => {
   const jobs = new JobManager();
   const session = sessions.create({ projectId: 'dashboard-project' });
   const job = jobs.submit({ projectId: 'dashboard-project', type: 'test' });
-  const dashboard = await startDashboard({ host: '127.0.0.1', port: 0, token: 'test-token', sessionManager: sessions, jobManager: jobs });
+  const dashboard = await startDashboard({ host: '127.0.0.1', port: 0, credentials: testCredentials, sessionManager: sessions, jobManager: jobs });
   try {
     const response = await fetch(`${dashboard.url}/v1/overview`, { headers: { authorization: 'Bearer test-token' } });
     const body = await response.json();
@@ -85,7 +98,7 @@ test('M4 dashboard overview reads persistent records', async () => {
   const store = new PersistentStore(join(root, 'state.db'));
   store.put('session', 's_store', { session_id: 's_store', state: 'ready', revision: 1 });
   store.put('job', 'j_store', { job_id: 'j_store', state: 'queued', revision: 0 });
-  const dashboard = await startDashboard({ host: '127.0.0.1', port: 0, token: 'test-token', store });
+  const dashboard = await startDashboard({ host: '127.0.0.1', port: 0, credentials: testCredentials, store });
   try {
     const response = await fetch(`${dashboard.url}/v1/overview`, { headers: { authorization: 'Bearer test-token' } });
     const body = await response.json();
@@ -100,7 +113,7 @@ test('M4 dashboard overview reads persistent records', async () => {
 });
 
 test('M4 dashboard streams authenticated events after a cursor', async () => {
-  const dashboard = await startDashboard({ host: '127.0.0.1', port: 0, token: 'test-token' });
+  const dashboard = await startDashboard({ host: '127.0.0.1', port: 0, credentials: testCredentials });
   dashboard.publishEvent({ type: 'job.state', summary: 'queued' });
   try {
     const response = await fetch(`${dashboard.url}/v1/events?cursor=0`, { headers: { authorization: 'Bearer test-token' } });
@@ -118,17 +131,18 @@ test('M4 dashboard streams authenticated events after a cursor', async () => {
 });
 
 test('M4 dashboard serves drilldowns and administrator settings', async () => {
+  const credentials = [dashboardCredential('viewer', 'viewer', 'viewer-token'), dashboardCredential('admin', 'administrator', 'admin-token')];
   const dashboard = await startDashboard({
     host: '127.0.0.1',
     port: 0,
-    token: 'test-token',
+    credentials,
     settings: { theme: 'system', retention_days: 30 },
     evidence: () => ({ evidence_id: 'ev_1', kind: 'console', summary: 'one error' }),
     sessions: () => [{ session_id: 's_1', state: 'ready', url: 'http://127.0.0.1:3000/' }],
     runs: () => [{ run_id: 'r_1', status: 'failed', evidence_refs: ['ev_1'] }],
   });
   try {
-    const headers = { authorization: 'Bearer test-token' };
+    const headers = { authorization: 'Bearer admin-token' };
     const session = await fetch(`${dashboard.url}/v1/sessions/s_1`, { headers });
     assert.equal(session.status, 200);
     assert.equal((await session.json()).session_id, 's_1');
@@ -141,12 +155,31 @@ test('M4 dashboard serves drilldowns and administrator settings', async () => {
     const settings = await fetch(`${dashboard.url}/v1/settings`, { headers });
     assert.equal(settings.status, 200);
     assert.equal((await settings.json()).retention_days, 30);
-    const denied = await fetch(`${dashboard.url}/v1/settings`, { method: 'PATCH', headers: { ...headers, 'x-spectre-role': 'viewer', 'content-type': 'application/json' }, body: JSON.stringify({ retention_days: 7 }) });
+    const denied = await fetch(`${dashboard.url}/v1/settings`, { method: 'PATCH', headers: { authorization: 'Bearer viewer-token', 'x-spectre-role': 'administrator', 'content-type': 'application/json' }, body: JSON.stringify({ retention_days: 7 }) });
     assert.equal(denied.status, 403);
-    const updated = await fetch(`${dashboard.url}/v1/settings`, { method: 'PATCH', headers: { ...headers, 'x-spectre-role': 'administrator', 'content-type': 'application/json' }, body: JSON.stringify({ retention_days: 7 }) });
+    const updated = await fetch(`${dashboard.url}/v1/settings`, { method: 'PATCH', headers: { ...headers, 'x-spectre-role': 'viewer', 'content-type': 'application/json' }, body: JSON.stringify({ retention_days: 7 }) });
     assert.equal(updated.status, 200);
     assert.equal((await updated.json()).retention_days, 7);
   } finally {
     await dashboard.stop();
+  }
+});
+
+test('dashboard auth config round-trips hashed credentials without plaintext tokens', async () => {
+  const { mkdtemp, readFile, rm, stat } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const root = await mkdtemp(join(tmpdir(), 'spectre-dashboard-auth-'));
+  const path = join(root, 'dashboard-auth.json');
+  const { config, token } = createDashboardConfig({ host: '127.0.0.1', port: 0 });
+  try {
+    await writeDashboardConfig(path, config);
+    const saved = JSON.parse(await readFile(path, 'utf8'));
+    assert.deepEqual(await readDashboardConfig(path), config);
+    assert.equal(JSON.stringify(saved).includes(token), false);
+    assert.deepEqual(credentialForDashboardToken(saved.credentials, token), { credential_id: 'administrator', role: 'administrator' });
+    if (process.platform !== 'win32') assert.equal((await stat(path)).mode & 0o777, 0o600);
+  } finally {
+    await rm(root, { recursive: true, force: true });
   }
 });

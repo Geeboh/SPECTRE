@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -25,20 +25,67 @@ test('GA storage persists bounded records across reopen with WAL enabled', () =>
   }
 });
 
-test('GA storage creates non-overwriting restorable backups', () => {
+test('GA storage creates non-overwriting restorable backups', async () => {
   const root = mkdtempSync(join(tmpdir(), 'spectre-storage-'));
   const file = join(root, 'state.db');
   const backup = join(root, 'backup', 'state.db');
   const store = new PersistentStore(file);
   try {
     store.put('job', 'j_backup', { job_id: 'j_backup', state: 'queued' });
-    assert.equal(store.backup(backup), backup);
+    assert.equal(await store.backup(backup), backup);
+    const originalBackup = readFileSync(backup);
+    await assert.rejects(store.backup(backup), /already exists/);
+    assert.deepEqual(readFileSync(backup), originalBackup);
     assert.equal(store.pruneBefore('job', new Date(Date.now() + 1000).toISOString()), 1);
+    store.close();
+
+    const restored = new PersistentStore(backup);
+    try {
+      assert.deepEqual(restored.get('job', 'j_backup'), { job_id: 'j_backup', state: 'queued' });
+      assert.equal(restored.integrityCheck(), true);
+    } finally {
+      restored.close();
+    }
   } finally {
     store.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('GA storage backup includes latest WAL writes and passes integrity check', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'spectre-storage-'));
+  const file = join(root, 'state.db');
+  const backup = join(root, 'backup.db');
+  const store = new PersistentStore(file);
+  try {
+    store.put('job', 'j_first', { job_id: 'j_first', state: 'queued' });
+    store.put('job', 'j_latest', { job_id: 'j_latest', state: 'running' });
+    assert.equal(await store.backup(backup), backup);
+    assert.equal(store.integrityCheck(), true);
+
     const restored = new PersistentStore(backup);
-    assert.deepEqual(restored.get('job', 'j_backup'), { job_id: 'j_backup', state: 'queued' });
-    restored.close();
+    try {
+      assert.deepEqual(restored.get('job', 'j_latest'), { job_id: 'j_latest', state: 'running' });
+      assert.equal(restored.integrityCheck(), true);
+    } finally {
+      restored.close();
+    }
+  } finally {
+    store.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('GA storage removes staged backup artifacts after backup failure', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'spectre-storage-'));
+  const file = join(root, 'state.db');
+  const store = new PersistentStore(file);
+  try {
+    store.close();
+    await assert.rejects(store.backup(join(root, 'failed.db')));
+    assert.deepEqual(readdirSync(root).filter(name => name.startsWith('.spectre-backup-')), []);
+  } finally {
+    store.close();
     rmSync(root, { recursive: true, force: true });
   }
 });

@@ -2,12 +2,13 @@ import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
 import { test } from 'node:test';
 import { startDashboard } from '../src/dashboard.mjs';
+import { createDashboardCredential } from '../src/dashboard-auth.mjs';
 
 test('M4 dashboard UX navigates overview, drilldowns, settings, and live session metadata', async () => {
   const dashboard = await startDashboard({
     host: '127.0.0.1',
     port: 0,
-    token: 'ux-token',
+    credentials: [createDashboardCredential({ id: 'admin', role: 'administrator', token: 'ux-token' })],
     settings: { theme: 'system', retention_days: 30, max_concurrent_jobs: 2 },
     sessions: () => [{ session_id: 's_ux', state: 'ready', browser_engine: 'chromium', url: 'http://127.0.0.1:3000/' }],
     runs: () => [{ job_id: 'j_ux', state: 'queued', revision: 0, result: null }],
@@ -15,15 +16,18 @@ test('M4 dashboard UX navigates overview, drilldowns, settings, and live session
   });
   const browser = await chromium.launch({ headless: true });
   try {
-    const context = await browser.newContext({ extraHTTPHeaders: { authorization: 'Bearer ux-token', 'x-spectre-role': 'administrator' } });
+    const context = await browser.newContext();
     const page = await context.newPage();
+    await page.addInitScript(() => sessionStorage.setItem('spectre-role', 'administrator'));
     await page.goto(`${dashboard.url}/`);
     assert.equal(await page.locator('#login').isVisible(), true);
     assert.equal(await page.locator('#app').isVisible(), false);
+    assert.equal(await page.locator('#role').count(), 0);
     await page.getByLabel('Token').fill('ux-token');
-    await page.getByLabel('Role').selectOption('administrator');
     await page.getByRole('button', { name: 'Connect' }).click();
     await assertEventually(page, () => page.getByRole('heading', { name: 'Overview' }).isVisible());
+    assert.equal(await page.locator('#connection').textContent(), 'Connected as administrator');
+    assert.equal(await page.evaluate(() => sessionStorage.getItem('spectre-role')), null);
 
     await page.getByRole('button', { name: 'Sessions' }).click();
     await assertEventually(page, () => page.getByText('s_ux').isVisible());

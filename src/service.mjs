@@ -113,7 +113,10 @@ export async function startService({ host = '127.0.0.1', port, capabilities, ses
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('service port must be an integer from 0 to 65535');
   if (store) {
     for (const session of store.list('session')) sessionManager.restore(session);
-    for (const job of store.list('job')) jobManager.restore(job);
+    for (const job of store.list('job')) {
+      const restored = jobManager.restore(job);
+      if (restored.state !== job.state || restored.revision !== job.revision) store.put('job', restored.job_id, restored);
+    }
   }
   const capabilityReport = capabilities ?? createCapabilityReport({
     backend: 'spectre-service',

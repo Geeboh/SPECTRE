@@ -34,7 +34,7 @@ if (process.argv.includes('test')) {
     stats: { expected: passed ? 1 : 0, unexpected: 0, flaky: 0, skipped: skipped ? 1 : 0 },
     suites: passed || skipped ? [{ specs: [{ file: process.env.FAKE_RUN_ID ? \`tests/\${id}.spec.ts\` : 'tests/smoke.spec.ts', title: id, tests: [{ projectName: 'chromium', results: [{ status: skipped ? 'skipped' : 'passed', duration: 9 }] }] }] }] : [],
   }));
-  console.error(process.env.FAKE_RUN_ID ? 'fixture debug stderr ' + id : 'fixture debug stderr');
+  console.error((process.env.FAKE_RUN_ID ? 'fixture debug stderr ' + id : 'fixture debug stderr') + (process.env.FAKE_SECRET ? ' ' + process.env.FAKE_SECRET : ''));
   process.exit(0);
 }
 console.error('unexpected mock command');
@@ -245,6 +245,25 @@ test('run: captures and inspects debug console output', () => {
     const debug = call(root, ['debug', '--lines', '1']);
     assert.equal(debug.status, 0, debug.stderr);
     assert.equal(debug.stdout.trim(), 'fixture debug stderr');
+  } finally { rmSync(root, {recursive:true, force:true}); }
+});
+test('run: redacts secret values only in persisted console artifacts', () => {
+  const root = fixture();
+  const secret = 'Bearer canary-token-value';
+  try {
+    const result = call(root, ['run', '--profile', 'affected', '--browser', 'chromium'], {FAKE_SECRET: secret});
+    assert.equal(result.status, 0, result.stderr);
+    for (const path of ['.playwright-fast/last-run.console.log', JSON.parse(readFileSync(join(root, '.playwright-fast/last-run.json'), 'utf8')).console]) {
+      const consoleText = readFileSync(join(root, path), 'utf8');
+      assert.doesNotMatch(consoleText, /canary-token-value/);
+      assert.match(consoleText, /fixture debug stderr/);
+      assert.match(consoleText, /Bearer \[REDACTED\]/);
+    }
+    const runDir = join(root, '.playwright-fast', 'runs');
+    const runId = JSON.parse(readFileSync(join(root, '.playwright-fast/last-run.json'), 'utf8')).runId;
+    const runConsole = readFileSync(join(runDir, runId, 'console.log'), 'utf8');
+    assert.doesNotMatch(runConsole, /canary-token-value/);
+    assert.match(runConsole, /fixture debug stderr/);
   } finally { rmSync(root, {recursive:true, force:true}); }
 });
 

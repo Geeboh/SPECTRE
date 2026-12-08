@@ -1,16 +1,10 @@
 import http from 'node:http';
-import { randomBytes, timingSafeEqual } from 'node:crypto';
-import { DASHBOARD_HTML } from './dashboard-ui.mjs';
+import { randomBytes } from 'node:crypto';
 import { networkInterfaces } from 'node:os';
+import { credentialForDashboardToken, isAllowedDashboardHost, isPrivateIpv4, validateDashboardCredentials } from './dashboard-auth.mjs';
+import { DASHBOARD_HTML } from './dashboard-ui.mjs';
 
 const DEFAULT_PORT = 4173;
-const ROLES = new Set(['viewer', 'operator', 'administrator']);
-
-function isPrivateIpv4(address) {
-  const parts = address.split('.').map(Number);
-  if (parts.length !== 4 || parts.some(part => !Number.isInteger(part) || part < 0 || part > 255)) return false;
-  return parts[0] === 127 || parts[0] === 10 || (parts[0] === 192 && parts[1] === 168) || (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31);
-}
 
 export function discoverLanHost() {
   for (const entries of Object.values(networkInterfaces())) {
@@ -20,11 +14,6 @@ export function discoverLanHost() {
   }
   throw new Error('no private IPv4 interface is available');
 }
-
-function validHost(host) {
-  return host === '127.0.0.1' || isPrivateIpv4(host);
-}
-
 function json(res, status, body) {
   const payload = JSON.stringify(body);
   res.writeHead(status, { 'cache-control': 'no-store', 'content-type': 'application/json; charset=utf-8', 'content-length': Buffer.byteLength(payload) });
@@ -36,23 +25,17 @@ function closeServer(server) {
   return new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
 }
 
-function authorized(req, token) {
+function principalFor(req, credentials) {
   const value = req.headers.authorization;
   const prefix = 'Bearer ';
-  if (typeof value !== 'string' || !value.startsWith(prefix)) return false;
-  const actual = Buffer.from(value.slice(prefix.length));
-  const expected = Buffer.from(token);
-  return actual.length === expected.length && timingSafeEqual(actual, expected);
-}
-function roleOf(req) {
-  const role = req.headers['x-spectre-role'];
-  return typeof role === 'string' && ROLES.has(role) ? role : 'viewer';
+  if (typeof value !== 'string' || !value.startsWith(prefix)) return null;
+  return credentialForDashboardToken(credentials, value.slice(prefix.length));
 }
 
-export async function startDashboard({ host = discoverLanHost(), port = DEFAULT_PORT, token = randomBytes(24).toString('hex'), overview, sessionManager, jobManager, store, sessions, runs, evidence, settings = {} } = {}) {
-  if (!validHost(host)) throw new Error('dashboard host must be loopback or a private IPv4 interface');
+export async function startDashboard({ host = '127.0.0.1', port = DEFAULT_PORT, credentials, overview, sessionManager, jobManager, store, sessions, runs, evidence, settings = {} } = {}) {
+  if (!isAllowedDashboardHost(host)) throw new Error('dashboard host must be loopback or a private IPv4 interface');
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('dashboard port must be an integer from 0 to 65535');
-  if (typeof token !== 'string' || token.length < 8) throw new Error('dashboard token must contain at least 8 characters');
+  validateDashboardCredentials(credentials);
   const overviewProvider = overview ?? (() => ({ sessions: store ? store.list('session') : sessions ? sessions() : sessionManager?.list() ?? [], jobs: store ? store.list('job') : runs ? runs() : jobManager?.list() ?? [] }));
   const sessionProvider = sessions ?? (() => store ? store.list('session') : sessionManager?.list() ?? []);
   const runProvider = runs ?? (() => store ? store.list('job') : jobManager?.list() ?? []);
@@ -72,7 +55,8 @@ export async function startDashboard({ host = discoverLanHost(), port = DEFAULT_
   };
   const server = http.createServer((req, res) => {
     const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
-    if (pathname !== '/' && !authorized(req, token)) {
+    const principal = pathname === '/' ? null : principalFor(req, credentials);
+    if (pathname !== '/' && !principal) {
       res.writeHead(401, { 'cache-control': 'no-store', 'content-type': 'application/json; charset=utf-8', 'www-authenticate': 'Bearer' });
       return res.end(JSON.stringify({ schema_version: '1.0', error: { code: 'AUTH_REQUIRED', message: 'authentication required' }, truncated: false }));
     }
@@ -82,6 +66,7 @@ export async function startDashboard({ host = discoverLanHost(), port = DEFAULT_
       res.writeHead(200, { 'cache-control': 'no-store', 'content-type': 'text/html; charset=utf-8', 'content-security-policy': `default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${uiNonce}'; connect-src 'self'`, 'content-length': Buffer.byteLength(dashboardHtml) });
       return res.end(dashboardHtml);
     }
+    if (pathname === '/v1/me') return json(res, 200, { schema_version: '1.0', ...principal });
     if (pathname === '/v1/overview') {
       const snapshot = overviewProvider() ?? {};
       const sessions = Array.isArray(snapshot.sessions) ? snapshot.sessions.slice(0, 64).map(session => ({ session_id: session.session_id, state: session.state, revision: session.revision })) : [];
@@ -105,7 +90,7 @@ export async function startDashboard({ host = discoverLanHost(), port = DEFAULT_
     }
     if (pathname === '/v1/settings') {
       if (req.method === 'GET') return json(res, 200, { schema_version: '1.0', ...dashboardSettings });
-      if (roleOf(req) !== 'administrator') return json(res, 403, { schema_version: '1.0', error: { code: 'PERMISSION_DENIED', message: 'administrator role required' }, truncated: false });
+      if (principal.role !== 'administrator') return json(res, 403, { schema_version: '1.0', error: { code: 'PERMISSION_DENIED', message: 'administrator role required' }, truncated: false });
       let body = '';
       req.on('data', chunk => { body += chunk; if (Buffer.byteLength(body) > 64 * 1024) req.destroy(); });
       req.on('end', () => {
@@ -136,9 +121,8 @@ export async function startDashboard({ host = discoverLanHost(), port = DEFAULT_
     }
     if (pathname === '/v1/health') return json(res, 200, { schema_version: '1.0', status: 'ok', service: 'spectre-dashboard', host, port: server.address()?.port ?? port, auth: 'bearer' });
     if (pathname === '/v1/admin') {
-      const role = typeof req.headers['x-spectre-role'] === 'string' && ROLES.has(req.headers['x-spectre-role']) ? req.headers['x-spectre-role'] : 'viewer';
-      if (role !== 'administrator') return json(res, 403, { schema_version: '1.0', error: { code: 'PERMISSION_DENIED', message: 'administrator role required' }, truncated: false });
-      return json(res, 200, { schema_version: '1.0', status: 'ok', role });
+      if (principal.role !== 'administrator') return json(res, 403, { schema_version: '1.0', error: { code: 'PERMISSION_DENIED', message: 'administrator role required' }, truncated: false });
+      return json(res, 200, { schema_version: '1.0', status: 'ok', role: principal.role });
     }
     return json(res, 404, { schema_version: '1.0', error: { code: 'NOT_FOUND', message: 'route not found' }, truncated: false });
   });
@@ -155,5 +139,5 @@ export async function startDashboard({ host = discoverLanHost(), port = DEFAULT_
     clients.clear();
     await closeServer(server);
   };
-  return { host, port: boundPort, token, url: `http://${host}:${boundPort}`, publishEvent, stop };
+  return { host, port: boundPort, url: `http://${host}:${boundPort}`, publishEvent, stop };
 }

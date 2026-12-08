@@ -136,6 +136,32 @@ test('M1 service restores sessions and jobs from persistent storage', async () =
     rmSync(root, { recursive: true, force: true });
   }
 });
+test('service recovers persisted running jobs as incomplete', async () => {
+  const { mkdtempSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { PersistentStore } = await import('../src/storage.mjs');
+  const { JobManager } = await import('../src/job-manager.mjs');
+  const root = mkdtempSync(join(tmpdir(), 'spectre-service-recovery-'));
+  const store = new PersistentStore(join(root, 'state.db'));
+  const job = { job_id: 'j_recovered', project_id: 'recovery-project', type: 'test', state: 'running', revision: 4, result: null };
+  store.put('job', job.job_id, job);
+  const jobs = new JobManager();
+  const service = await startService({ port: 0, store, jobManager: jobs });
+  try {
+    const response = await fetch(`${service.url}/v1/runs/${job.job_id}`);
+    const recovered = await response.json();
+    assert.equal(response.status, 200);
+    assert.equal(recovered.state, 'incomplete');
+    assert.equal(recovered.revision, 5);
+    assert.equal(store.get('job', job.job_id).state, 'incomplete');
+    assert.throws(() => jobs.complete(job.job_id, recovered.revision, { status: 'passed' }), error => error.code === 'INVALID_JOB_TRANSITION');
+  } finally {
+    await service.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 
 test('M1 service refuses non-loopback binding', async () => {
   await assert.rejects(() => startService({ host: '0.0.0.0', port: 0 }), /loopback/i);

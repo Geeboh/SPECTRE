@@ -52,7 +52,7 @@ pre { overflow:auto; white-space:pre-wrap; word-break:break-word; background:#0b
 <header class="topbar"><div class="brand">SPECTRE</div><div id="connection" class="status">Disconnected</div></header>
 <div id="login" class="login panel">
   <h1>Connect to SPECTRE</h1><p class="muted">Enter the local dashboard token. No browser cookies or page content are shown here.</p>
-  <form id="login-form"><label class="field">Token<input id="token" type="password" autocomplete="off" required></label><label class="field">Role<select id="role"><option>viewer</option><option>operator</option><option>administrator</option></select></label><button>Connect</button></form><p id="login-error" class="alert" hidden></p>
+  <form id="login-form"><label class="field">Token<input id="token" type="password" autocomplete="off" required></label><button>Connect</button></form><p id="login-error" class="alert" hidden></p>
 </div>
 <div id="app" class="layout" hidden>
 <nav aria-label="Dashboard views"><button data-view="overview" aria-current="true">Overview</button><button data-view="sessions">Sessions</button><button data-view="runs">Runs &amp; audits</button><button data-view="evidence">Evidence</button><button data-view="settings">Settings</button></nav>
@@ -65,10 +65,11 @@ pre { overflow:auto; white-space:pre-wrap; word-break:break-word; background:#0b
 </main></div>
 <script nonce="__SPECTRE_NONCE__">
 (() => {
-  const state = { token: sessionStorage.getItem('spectre-token') || '', role: sessionStorage.getItem('spectre-role') || 'viewer', cursor: 0, sessions: [], jobs: [] };
+  const state = { token: sessionStorage.getItem('spectre-token') || '', cursor: 0, sessions: [], jobs: [] };
+  sessionStorage.removeItem('spectre-role');
   const $ = id => document.getElementById(id);
   const escapeHtml = value => String(value ?? '').replace(/[&<>'"]/g, char => ({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[char]));
-  const authHeaders = () => ({ authorization: 'Bearer ' + state.token, 'x-spectre-role': state.role });
+  const authHeaders = () => ({ authorization: 'Bearer ' + state.token });
   async function request(path, options = {}) {
     const response = await fetch(path, { ...options, headers: { ...authHeaders(), ...(options.headers || {}) } });
     if (response.status === 401) throw new Error('AUTH_REQUIRED');
@@ -77,7 +78,7 @@ pre { overflow:auto; white-space:pre-wrap; word-break:break-word; background:#0b
     return body;
   }
   function showLogin(message = '') { $('login').hidden = false; $('app').hidden = true; $('login-error').hidden = !message; $('login-error').textContent = message; }
-  function showApp() { $('login').hidden = true; $('app').hidden = false; $('connection').textContent = 'Connected as ' + state.role; }
+  function showApp(role) { $('login').hidden = true; $('app').hidden = false; $('connection').textContent = 'Connected as ' + role; }
   function badge(value) { return '<span class="badge ' + escapeHtml(value) + '">' + escapeHtml(value) + '</span>'; }
   function renderTables() {
     $('session-count').textContent = state.sessions.length; $('job-count').textContent = state.jobs.length;
@@ -95,9 +96,9 @@ pre { overflow:auto; white-space:pre-wrap; word-break:break-word; background:#0b
   function switchView(name) { document.querySelectorAll('.view').forEach(view => view.classList.toggle('active', view.id === 'view-' + name)); document.querySelectorAll('nav button').forEach(button => button.setAttribute('aria-current', String(button.dataset.view === name))); if (name === 'settings') loadSettings().catch(error => { $('settings-message').textContent = error.message; }); }
   document.querySelectorAll('nav button').forEach(button => button.addEventListener('click', () => switchView(button.dataset.view)));
   $('refresh').addEventListener('click', () => loadOverview().catch(error => showLogin(error.message)));
-  $('login-form').addEventListener('submit', event => { event.preventDefault(); state.token = $('token').value; state.role = $('role').value; sessionStorage.setItem('spectre-token', state.token); sessionStorage.setItem('spectre-role', state.role); loadOverview().then(() => { showApp(); connectEvents(); }).catch(error => showLogin(error.message)); });
+  $('login-form').addEventListener('submit', event => { event.preventDefault(); state.token = $('token').value; sessionStorage.setItem('spectre-token', state.token); Promise.all([loadOverview(), request('/v1/me')]).then(([, principal]) => { showApp(principal.role); connectEvents(); }).catch(error => showLogin(error.message)); });
   $('settings-form').addEventListener('submit', async event => { event.preventDefault(); try { const body = await request('/v1/settings', { method:'PATCH', headers:{'content-type':'application/json'}, body:JSON.stringify({ theme:$('setting-theme').value, retention_days:Number($('setting-retention').value), max_concurrent_jobs:Number($('setting-jobs').value) }) }); $('settings-message').textContent = 'Saved at ' + new Date().toLocaleTimeString(); $('setting-retention').value = body.retention_days; } catch (error) { $('settings-message').textContent = error.message; } });
-  if (state.token) loadOverview().then(() => { showApp(); connectEvents(); }).catch(() => showLogin('Authentication required'));
+  if (state.token) Promise.all([loadOverview(), request('/v1/me')]).then(([, principal]) => { showApp(principal.role); connectEvents(); }).catch(() => showLogin('Authentication required'));
 })();
 </script>
 </body>

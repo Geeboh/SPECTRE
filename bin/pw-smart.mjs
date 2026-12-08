@@ -65,6 +65,11 @@ function reportSubprocessFailure(result, label) {
 }
 const DEBUG_CHUNK_BYTES = 64 * 1024;
 const DEBUG_MAX_BYTES = 8 * 1024 * 1024;
+function redactSecrets(text) {
+  return text
+    .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/-]+=*/gi, '$1[REDACTED]')
+    .replace(/(\b(?:api[_-]?key|access[_-]?token|auth(?:orization)?|client[_-]?secret|password|passwd|secret)\b\s*[:=]\s*)(["']?)[^\s"',;]+/gi, '$1$2[REDACTED]');
+}
 function readTail(file, lines) {
   const fd = openSync(file, 'r');
   try {
@@ -205,7 +210,7 @@ try {
   const runDir=resolve(DIR,'runs',runId);
   mkdirSync(runDir,{recursive:true});
   const consoleData=[result.stdout ? `[stdout]\n${result.stdout}` : '', result.stderr ? `[stderr]\n${result.stderr}` : ''].filter(Boolean).join('\n');
-  const consoleText=consoleData ? `${consoleData}\n` : '';
+  const consoleText=consoleData ? `${redactSecrets(consoleData)}\n` : '';
   const runConsolePath=resolve(runDir,'console.log');
   const latestConsolePath=resolve(DIR,'last-run.console.log');
   atomicWrite(runConsolePath, consoleText);

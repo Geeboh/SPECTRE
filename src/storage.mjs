@@ -1,6 +1,6 @@
-import { DatabaseSync } from 'node:sqlite';
-import { copyFileSync, existsSync, mkdirSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { backup as sqliteBackup, DatabaseSync } from 'node:sqlite';
+import { existsSync, linkSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 
 const MAX_RECORD_BYTES = 64 * 1024;
 
@@ -68,13 +68,35 @@ export class PersistentStore {
     return Number(this.#delete.run(kind, before).changes);
   }
 
-  backup(destination) {
+  async backup(destination) {
     required(destination, 'destination');
     if (existsSync(destination)) throw new Error('backup destination already exists');
-    this.#db.exec('PRAGMA wal_checkpoint(FULL)');
     mkdirSync(dirname(destination), { recursive: true });
-    copyFileSync(this.#file, destination);
-    return destination;
+    const staging = mkdtempSync(join(dirname(destination), '.spectre-backup-'));
+    const stagedFile = join(staging, 'backup.db');
+    try {
+      await sqliteBackup(this.#db, stagedFile);
+      const backupDb = new DatabaseSync(stagedFile, { readOnly: true });
+      try {
+        if (backupDb.prepare('PRAGMA integrity_check(1)').get().integrity_check !== 'ok') {
+          throw new Error('backup integrity check failed');
+        }
+      } finally {
+        backupDb.close();
+      }
+      try {
+        linkSync(stagedFile, destination);
+      } catch (error) {
+        if (error.code === 'EEXIST') throw new Error('backup destination already exists');
+        throw error;
+      }
+      return destination;
+    } finally {
+      rmSync(staging, { recursive: true, force: true });
+    }
+  }
+  integrityCheck() {
+    return this.#db.prepare('PRAGMA integrity_check(1)').get().integrity_check === 'ok';
   }
   close() {
     if (!this.#db) return;

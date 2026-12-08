@@ -46,10 +46,11 @@ export class JobManager {
     return copy(job);
   }
   restore(job) {
-    if (!job || typeof job !== 'object' || typeof job.job_id !== 'string' || typeof job.project_id !== 'string' || !['queued', 'running', 'completed', 'failed', 'canceled'].includes(job.state) || !Number.isInteger(job.revision) || job.revision < 0) throw jobError('INVALID_JOB', 'stored job is invalid');
+    if (!job || typeof job !== 'object' || typeof job.job_id !== 'string' || typeof job.project_id !== 'string' || !['queued', 'running', 'completed', 'failed', 'canceled', 'incomplete'].includes(job.state) || !Number.isInteger(job.revision) || job.revision < 0) throw jobError('INVALID_JOB', 'stored job is invalid');
     if (this.#jobs.has(job.job_id)) return this.get(job.job_id);
-    this.#jobs.set(job.job_id, copy(job));
-    return copy(job);
+    const restored = job.state === 'running' ? { ...job, state: 'incomplete', revision: job.revision + 1 } : job;
+    this.#jobs.set(job.job_id, copy(restored));
+    return copy(restored);
   }
 
   get(jobId) {
