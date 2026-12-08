@@ -1,5 +1,7 @@
 import { EventEmitter } from 'node:events';
 import { randomUUID } from 'node:crypto';
+import dns from 'node:dns/promises';
+import { isIP } from 'node:net';
 import { chromium, firefox, webkit } from 'playwright';
 
 const BROWSERS = { chromium, firefox, webkit };
@@ -11,6 +13,106 @@ const OPEN_TIMEOUT_MS = 30_000;
 const ACTION_TIMEOUT_MS = 5000;
 const MAX_CONTROL_COUNT = 64;
 const CONTROL_SELECTOR = 'button, [role="button"], input[type="button"], input[type="submit"], input[type="reset"], input[type="checkbox"], input[type="radio"], select, textarea, a[href]';
+const LOOPBACK_HOSTNAMES = new Set(['localhost', 'localhost.']);
+function rawHost(url) {
+  const authority = url.match(/^[a-z][a-z\d+.-]*:\/\/([^/?#]*)/i)?.[1];
+  if (authority === undefined) return null;
+  const hostPort = authority.slice(authority.lastIndexOf('@') + 1);
+  if (hostPort.startsWith('[')) {
+    const end = hostPort.indexOf(']');
+    return end < 0 ? hostPort : hostPort.slice(0, end + 1);
+  }
+  const separator = hostPort.lastIndexOf(':');
+  return separator > -1 && hostPort.indexOf(':') === separator ? hostPort.slice(0, separator) : hostPort;
+}
+function hasUserInfo(url) {
+  return url.match(/^[a-z][a-z\d+.-]*:\/\/([^/?#]*)/i)?.[1]?.includes('@') ?? false;
+}
+
+function ipv4Value(address) {
+  return address.split('.').reduce((value, part) => (value << 8n) | BigInt(part), 0n);
+}
+
+function ipv6Value(address) {
+  const parts = address.toLowerCase().split('::');
+  const parse = value => value ? value.split(':').flatMap(part => {
+    if (!part.includes('.')) return [parseInt(part, 16)];
+    const ipv4 = ipv4Value(part);
+    return [Number(ipv4 >> 16n), Number(ipv4 & 0xffffn)];
+  }) : [];
+  const left = parse(parts[0]);
+  const right = parse(parts[1]);
+  const groups = parts.length === 2 ? [...left, ...Array(8 - left.length - right.length).fill(0), ...right] : left;
+  return groups.reduce((value, part) => (value << 16n) | BigInt(part), 0n);
+}
+
+function restrictedAddress(address) {
+  const family = isIP(address);
+  if (family === 4) {
+    const value = ipv4Value(address);
+    return (value >> 24n) === 0n ||
+      (value >> 24n) === 127n ||
+      (value >= 0x0a000000n && value <= 0x0affffffn) ||
+      (value >= 0x64400000n && value <= 0x647fffffn) ||
+      (value >= 0xac100000n && value <= 0xac1fffffn) ||
+      (value >= 0xa9fe0000n && value <= 0xa9feffffn) ||
+      (value >= 0xc0a80000n && value <= 0xc0a8ffffn) ||
+      (value >> 28n) === 0xen ||
+      (value >> 28n) === 0xfn;
+  }
+  if (family !== 6) return false;
+  const value = ipv6Value(address);
+  if (value === 0n || value === 1n || (value >> 120n) === 0xffn ||
+      (value >> 121n) === 0x7en || (value >> 121n) === 0x7fn ||
+      (value >> 118n) === 0x3fan) return true;
+  if ((value >> 32n) === 0xffffn) {
+    const mapped = value & 0xffffffffn;
+    const ipv4 = [24n, 16n, 8n, 0n].map(shift => Number((mapped >> shift) & 0xffn)).join('.');
+    return restrictedAddress(ipv4);
+  }
+  return false;
+}
+
+function loopbackHostname(hostname) {
+  return LOOPBACK_HOSTNAMES.has(hostname.toLowerCase());
+}
+
+async function assertNavigationTarget(url, allowedOrigins) {
+  let target;
+  try {
+    target = new URL(url);
+  } catch {
+    throw browserError('UNTRUSTED_ORIGIN', 'navigation target is not a valid URL');
+  }
+  if (!['http:', 'https:'].includes(target.protocol) || target.username || target.password || hasUserInfo(url)) {
+    throw browserError('UNTRUSTED_ORIGIN', 'navigation target is not permitted');
+  }
+  if (!allowedOrigins.includes(target.origin)) {
+    throw browserError('UNTRUSTED_ORIGIN', `origin ${target.origin} is not allowlisted`);
+  }
+  const host = target.hostname.toLowerCase();
+  const ipHost = host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
+  const originalHost = rawHost(url)?.toLowerCase();
+  if (originalHost && originalHost !== host && originalHost !== `[${ipHost}]`) {
+    throw browserError('UNTRUSTED_ORIGIN', 'navigation target uses a malformed or encoded host');
+  }
+  if (isIP(ipHost)) {
+    if (restrictedAddress(ipHost) && !allowedOrigins.includes(target.origin)) {
+      throw browserError('UNTRUSTED_ORIGIN', `origin ${target.origin} is not allowlisted`);
+    }
+    return target;
+  }
+  let addresses;
+  try {
+    addresses = await dns.lookup(ipHost, { all: true, order: 'verbatim' });
+  } catch {
+    throw browserError('UNTRUSTED_ORIGIN', `hostname ${ipHost} could not be resolved`);
+  }
+  if (!addresses.length || (!loopbackHostname(ipHost) && addresses.some(({ address }) => restrictedAddress(address)))) {
+    throw browserError('UNTRUSTED_ORIGIN', `hostname ${ipHost} resolves to a private address`);
+  }
+  return target;
+}
 
 function controlName(snapshot, fallback = '') {
   const match = snapshot.trimStart().match(/^(?:-\s*)?[^\s]+ "((?:[^"\\]|\\.)*)"/);
@@ -75,17 +177,21 @@ export class BrowserSessionManager extends EventEmitter {
     return item.failureClosePromise;
   }
 
-  #assertAllowed(item) {
+  async #assertAllowed(item) {
     if (item.session.state !== 'ready' || !item.page || item.page.isClosed()) {
       throw browserError('SESSION_CLOSED', `session ${item.session.session_id} is not ready`);
     }
-    let origin;
+    if (item.navigationPolicyError) {
+      const error = item.navigationPolicyError;
+      item.navigationPolicyError = null;
+      await (item.failureClosePromise ?? this.#fail(item, 'UNTRUSTED_ORIGIN'));
+      throw error;
+    }
     try {
-      origin = new URL(item.page.url()).origin;
-    } catch {}
-    if (!item.session.allowed_origins.includes(origin)) {
-      this.#fail(item, 'UNTRUSTED_ORIGIN');
-      throw browserError('UNTRUSTED_ORIGIN', `origin ${origin ?? 'unknown'} is not allowlisted`);
+      await assertNavigationTarget(item.page.url(), item.session.allowed_origins);
+    } catch (error) {
+      await (item.failureClosePromise ?? this.#fail(item, 'UNTRUSTED_ORIGIN'));
+      throw error;
     }
   }
 
@@ -101,7 +207,7 @@ export class BrowserSessionManager extends EventEmitter {
     }
     if (!['http:', 'https:'].includes(target.protocol)) throw browserError('INVALID_INPUT', 'url must use http or https');
     if (allowedOrigins.some(origin => origin.includes('*'))) throw browserError('INVALID_INPUT', 'allowedOrigins cannot contain wildcard hosts');
-    if (!allowedOrigins.includes(target.origin)) throw browserError('UNTRUSTED_ORIGIN', `origin ${target.origin} is not allowlisted`);
+    await assertNavigationTarget(url, allowedOrigins);
     throwIfAborted(signal);
 
     const sessionId = `bs_${randomUUID()}`;
@@ -131,7 +237,7 @@ export class BrowserSessionManager extends EventEmitter {
       networkTruncated: false,
       controlRefs: new Map(),
       documentGeneration: 0,
-      failureClosePromise: null,
+      navigationPolicyError: null,
     };
     const cleanup = () => {
       if (!cleanupPromise) cleanupPromise = closeResources(context, browser);
@@ -157,6 +263,24 @@ export class BrowserSessionManager extends EventEmitter {
         if (frame === page.mainFrame()) {
           item.documentGeneration++;
           this.#clearControlRefs(item, false);
+          void assertNavigationTarget(frame.url(), allowedOrigins).catch(error => {
+            item.navigationPolicyError ??= error;
+          });
+        }
+      });
+      await page.route('**/*', async (route, request) => {
+        if (!request.isNavigationRequest()) return route.continue();
+        let mainFrame = true;
+        try {
+          mainFrame = request.frame() === page.mainFrame();
+        } catch {}
+        if (!mainFrame) return route.continue();
+        try {
+          await assertNavigationTarget(request.url(), allowedOrigins);
+          await route.continue();
+        } catch (error) {
+          item.navigationPolicyError ??= error;
+          await route.abort('blockedbyclient').catch(() => {});
         }
       });
       page.on('close', () => this.#fail(item));
@@ -186,11 +310,11 @@ export class BrowserSessionManager extends EventEmitter {
       page.on('response', response => recordNetwork({ kind: 'response', url: response.url().slice(0, MAX_TEXT), status: response.status() }));
       item.networkEvents = networkEvents;
       Object.defineProperty(item, 'networkTruncated', { get: () => networkTruncated });
-      await page.goto(target.href, { waitUntil: 'domcontentloaded', timeout: OPEN_TIMEOUT_MS });
+      await page.goto(target.href, { waitUntil: 'load', timeout: OPEN_TIMEOUT_MS });
       throwIfAborted(signal);
       if (item.session.state === 'failed') throw browserError('BROWSER_DISCONNECTED', 'browser session became unavailable during startup');
-      const finalUrl = new URL(page.url());
-      if (!allowedOrigins.includes(finalUrl.origin)) throw browserError('UNTRUSTED_ORIGIN', `origin ${finalUrl.origin} is not allowlisted`);
+      if (item.navigationPolicyError) throw item.navigationPolicyError;
+      const finalUrl = await assertNavigationTarget(page.url(), allowedOrigins);
       item.session = {
         ...item.session,
         state: 'ready',
@@ -199,6 +323,7 @@ export class BrowserSessionManager extends EventEmitter {
       };
       return copy(item.session);
     } catch (error) {
+      if (item.navigationPolicyError) error = item.navigationPolicyError;
       const closed = await cleanup();
       item.browser = item.context = item.page = null;
       item.session = { ...item.session, state: error.code === 'UNTRUSTED_ORIGIN' || item.session.state === 'failed' || !closed ? 'failed' : 'closed', revision: item.session.revision + 1 };
@@ -213,7 +338,7 @@ export class BrowserSessionManager extends EventEmitter {
     const item = this.#sessions.get(sessionId);
     if (!item) throw browserError('SESSION_NOT_FOUND', `session ${sessionId} was not found`);
     if (!Number.isInteger(limit) || limit < 1 || limit > MAX_CONTROL_COUNT) throw browserError('INVALID_INPUT', 'control limit must be an integer from 1 to 64');
-    this.#assertAllowed(item);
+    await this.#assertAllowed(item);
     this.#clearControlRefs(item);
 
     const page = item.page;
@@ -269,7 +394,7 @@ export class BrowserSessionManager extends EventEmitter {
       const url = page.url();
       const title = await page.title();
       if (url.length > MAX_TEXT || title.length > MAX_TEXT) truncated = true;
-      this.#assertAllowed(item);
+      await this.#assertAllowed(item);
       if (item.page !== page || item.documentGeneration !== generation || url !== pageUrl) {
         throw browserError('STALE_REFERENCE', 'page changed while controls were discovered');
       }
@@ -293,7 +418,7 @@ export class BrowserSessionManager extends EventEmitter {
     let timer;
     let activeReference;
     try {
-      this.#assertAllowed(item);
+      await this.#assertAllowed(item);
       activeReference = item.controlRefs.get(controlRef);
       const page = item.page;
       const url = page.url();
@@ -319,11 +444,12 @@ export class BrowserSessionManager extends EventEmitter {
           throw browserError('STALE_REFERENCE', 'control reference is stale');
         }
         if (!visible || !enabled) throw browserError('CONTROL_NOT_ACTIONABLE', 'control is hidden or disabled');
+        await this.#assertAllowed(item);
         await activeReference.element.click({ timeout: ACTION_TIMEOUT_MS });
-        this.#assertAllowed(item);
+        await this.#assertAllowed(item);
         const finalUrl = page.url();
         const title = await page.title();
-        this.#assertAllowed(item);
+        await this.#assertAllowed(item);
         return {
           url: finalUrl.slice(0, MAX_TEXT),
           origin: new URL(finalUrl).origin,
@@ -336,8 +462,9 @@ export class BrowserSessionManager extends EventEmitter {
       try {
         return await Promise.race([attempt(), timeout]);
       } catch (error) {
+        if (item.navigationPolicyError) await this.#assertAllowed(item);
         if (error.code === 'UNTRUSTED_ORIGIN') {
-          await item.failureClosePromise;
+          await (item.failureClosePromise ?? this.#fail(item, 'UNTRUSTED_ORIGIN'));
           throw error;
         }
         if (error.code === 'ACTION_TIMEOUT' || error.name === 'TimeoutError') {
@@ -364,16 +491,16 @@ export class BrowserSessionManager extends EventEmitter {
   async inspect(sessionId, source = 'summary', options = {}) {
     const item = this.#sessions.get(sessionId);
     if (!item) throw browserError('SESSION_NOT_FOUND', `session ${sessionId} was not found`);
-    this.#assertAllowed(item);
+    await this.#assertAllowed(item);
     const base = { session_id: sessionId, state: item.session.state, url: item.page.url() };
     if (source === 'summary') {
       const title = await item.page.title();
-      this.#assertAllowed(item);
+      await this.#assertAllowed(item);
       return { ...base, title: title.slice(0, MAX_TEXT) };
     }
     if (source === 'dom') {
       const body_text = await item.page.locator('body').innerText();
-      this.#assertAllowed(item);
+      await this.#assertAllowed(item);
       return { ...base, body_text: body_text.slice(0, MAX_TEXT) };
     }
     if (source === 'console') return { ...base, messages: item.consoleMessages.map(message => ({ ...message })), truncated: item.consoleTruncated };
@@ -389,7 +516,7 @@ export class BrowserSessionManager extends EventEmitter {
           return { display: style.display, position: style.position, color: style.color, background_color: style.backgroundColor, width: style.width, height: style.height };
         }),
       ]);
-      this.#assertAllowed(item);
+      await this.#assertAllowed(item);
       return { ...base, selector, computed, box };
     }
     if (source === 'storage') {
@@ -403,7 +530,7 @@ export class BrowserSessionManager extends EventEmitter {
         same_site: cookie.sameSite,
       }));
       const storage = await item.page.evaluate(() => ({ origin: location.origin, keys: Object.keys(localStorage).slice(0, 64) }));
-      this.#assertAllowed(item);
+      await this.#assertAllowed(item);
       return { ...base, cookies, origins: [{ origin: storage.origin, keys: storage.keys }], truncated: cookies.length >= 64 || storage.keys.length >= 64 };
     }
     if (source === 'performance') {
@@ -411,12 +538,12 @@ export class BrowserSessionManager extends EventEmitter {
         const entry = performance.getEntriesByType('navigation')[0];
         return entry ? { type: entry.type, duration_ms: entry.duration, dom_content_loaded_ms: entry.domContentLoadedEventEnd, load_event_ms: entry.loadEventEnd, transfer_size: entry.transferSize } : null;
       });
-      this.#assertAllowed(item);
+      await this.#assertAllowed(item);
       return { ...base, navigation };
     }
     if (source === 'a11y') {
       const snapshot = await item.page.locator('body').ariaSnapshot();
-      this.#assertAllowed(item);
+      await this.#assertAllowed(item);
       return { ...base, snapshot: snapshot.slice(0, MAX_TEXT), truncated: snapshot.length > MAX_TEXT };
     }
     throw browserError('UNSUPPORTED_INSPECTION', `inspection source ${source} is unavailable`);

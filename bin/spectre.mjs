@@ -9,8 +9,11 @@ const mapping = { version: 'version', doctor: 'doctor', plan: 'plan', test: 'run
 const isStatus = command === 'status';
 const isDashboard = command === 'dashboard';
 const isDataCommand = command === 'backup' || command === 'restore';
+const isLifecycleCommand = command === 'update' || command === 'uninstall';
+const isEvidenceCommand = command === 'evidence';
+const isBenchmarkCommand = command === 'benchmark';
 const action = mapping[command];
-if (!isStatus && !isDashboard && !isDataCommand && !action) {
+if (!isStatus && !isDashboard && !isDataCommand && !isLifecycleCommand && !isEvidenceCommand && !isBenchmarkCommand && !action) {
   console.error(`ERROR: unsupported spectre command ${command}`);
   process.exit(2);
 }
@@ -20,8 +23,8 @@ if (command === 'version') {
 }
 
 const bin = dirname(fileURLToPath(import.meta.url));
-const runner = resolve(bin, isStatus ? 'spectre-status.mjs' : isDashboard ? 'spectre-dashboard.mjs' : isDataCommand ? 'spectre-data.mjs' : 'pw-smart.mjs');
-const forwardedArgs = isDashboard || isStatus ? args : isDataCommand ? [command, ...args] : [action, ...args];
+const runner = resolve(bin, isStatus ? 'spectre-status.mjs' : isDashboard ? 'spectre-dashboard.mjs' : isDataCommand || isEvidenceCommand ? 'spectre-data.mjs' : isLifecycleCommand ? 'spectre-lifecycle.mjs' : isBenchmarkCommand ? '../scripts/benchmark-m3.mjs' : 'pw-smart.mjs');
+const forwardedArgs = isDashboard || isStatus ? args : isDataCommand || isLifecycleCommand || isEvidenceCommand ? [command, ...args] : isBenchmarkCommand ? args : [action, ...args];
 if (isDashboard) {
   const child = spawn(process.execPath, [runner, ...forwardedArgs], { cwd: process.cwd(), stdio: 'inherit' });
   const stopChild = signal => child.kill(signal);

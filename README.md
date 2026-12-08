@@ -110,6 +110,14 @@ The loopback API supports metadata sessions and explicit Chromium sessions opene
 Back up the SQLite state database with `node bin/spectre.mjs backup --data PATH --out PATH`. The backup uses SQLite's backup API and refuses to overwrite an existing destination.
 Restore into a new path with `node bin/spectre.mjs restore --data PATH --from BACKUP`. Replacing an existing database requires a new non-overwriting `--backup PATH`.
 
+Capture a local benchmark baseline with:
+
+```bash
+node bin/spectre.mjs benchmark --iterations 20 --out ./artifacts/spectre-benchmark.json
+```
+
+The report records package, commit, browser, cache, and fixture facts, cold and warm trials, CPU and RSS observations, failures, retries, and the output artifact hash. Token counts are marked unavailable. This command reports a baseline only and makes no speedup claim.
+
 This preview does not replace v2 workflows. Existing `pw-smart` CLI commands and `/pw-fast` commands remain available. Dashboard actions are metadata-only, the service stays loopback-only, and cross-device LAN access needs a manual test on each network. Optional M5 and M6 adapters are not included. This is not a general-availability release.
 
 Migration note: keep using `pw-smart` and `pw-fast` for existing Playwright workflows. Start the dashboard separately when you need the v3 preview; no existing v2 command is renamed or removed.

@@ -229,6 +229,22 @@ test('M2 browser session rejects malformed and non-web URLs with typed input err
     allowedOrigins: ['http://*.example.com', 'http://example.com'],
   }), error => error.code === 'INVALID_INPUT');
 });
+test('browser session rejects userinfo, private IP, and encoded IP navigation targets', async () => {
+  const manager = new BrowserSessionManager();
+  await assert.rejects(
+    () => manager.open({ url: 'http://user:pass@127.0.0.1:1/', allowedOrigins: ['http://127.0.0.1:1'] }),
+    error => error.code === 'UNTRUSTED_ORIGIN',
+  );
+  await assert.rejects(
+    () => manager.open({ url: 'http://169.254.169.254/', allowedOrigins: [] }),
+    error => error.code === 'UNTRUSTED_ORIGIN',
+  );
+  await assert.rejects(
+    () => manager.open({ url: 'http://2130706433/', allowedOrigins: ['http://127.0.0.1'] }),
+    error => error.code === 'UNTRUSTED_ORIGIN',
+  );
+});
+
 
 test('M2 browser session rejects redirects outside the allowlist and closes Chromium', async () => {
   const destination = await fixtureServer();
