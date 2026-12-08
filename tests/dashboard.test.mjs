@@ -7,6 +7,7 @@ import { test } from 'node:test';
 import { discoverLanHost, startDashboard } from '../src/dashboard.mjs';
 import { createDashboardConfig, createDashboardCredential, credentialForDashboardToken, readDashboardConfig, writeDashboardConfig } from '../src/dashboard-auth.mjs';
 
+import { startService } from '../src/service.mjs';
 const dashboardCredential = (id, role, token) => createDashboardCredential({ id, role, token });
 const testCredentials = [dashboardCredential('test-admin', 'administrator', 'test-token')];
 
@@ -158,13 +159,53 @@ test('M4 dashboard streams authenticated events after a cursor', async () => {
   }
 });
 
+test('dashboard forwards service state events to the authenticated stream', async () => {
+  let dashboard;
+  const service = await startService({
+    port: 0,
+    operatorToken: 'dashboard-service-operator-token',
+    onEvent: event => dashboard?.publishEvent(event),
+  });
+  dashboard = await startDashboard({ host: '127.0.0.1', port: 0, credentials: testCredentials });
+  try {
+    const created = await fetch(`${service.url}/v1/sessions`, {
+      method: 'POST',
+      headers: {
+        authorization: 'Bearer dashboard-service-operator-token',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ project_id: 'dashboard-event-project', allowed_origins: ['http://127.0.0.1:3000'] }),
+    });
+    assert.equal(created.status, 201);
+
+    const response = await fetch(`${dashboard.url}/v1/events?cursor=0`, {
+      headers: { authorization: 'Bearer test-token' },
+    });
+    assert.equal(response.status, 200);
+    const reader = response.body.getReader();
+    try {
+      const chunk = await reader.read();
+      const text = new TextDecoder().decode(chunk.value);
+      assert.match(text, /event: session\.state/);
+      assert.match(text, /created/);
+    } finally {
+      await reader.cancel();
+    }
+  } finally {
+    await dashboard.stop();
+    await service.stop();
+  }
+});
+
 test('M4 dashboard serves drilldowns and administrator settings', async () => {
   const credentials = [dashboardCredential('viewer', 'viewer', 'viewer-token'), dashboardCredential('admin', 'administrator', 'admin-token')];
+  const settingsUpdates = [];
   const dashboard = await startDashboard({
     host: '127.0.0.1',
     port: 0,
     credentials,
     settings: { theme: 'system', retention_days: 30 },
+    onSettingsChange: settings => settingsUpdates.push(settings),
     evidence: () => ({ evidence_id: 'ev_1', kind: 'console', summary: 'one error' }),
     sessions: () => [{ session_id: 's_1', state: 'ready', url: 'http://127.0.0.1:3000/' }],
     runs: () => [{ run_id: 'r_1', status: 'failed', evidence_refs: ['ev_1'] }],
@@ -197,6 +238,8 @@ test('M4 dashboard serves drilldowns and administrator settings', async () => {
     const sameOrigin = await fetch(`${dashboard.url}/v1/settings`, { method: 'PATCH', headers: { ...headers, origin: dashboard.url, 'content-type': 'application/json' }, body: JSON.stringify({ retention_days: 14 }) });
     assert.equal(sameOrigin.status, 200);
     assert.equal((await sameOrigin.json()).retention_days, 14);
+    assert.equal(settingsUpdates.at(-1).retention_days, 14);
+    assert.equal(settingsUpdates.at(-1).max_concurrent_jobs, 1);
   } finally {
     await dashboard.stop();
   }

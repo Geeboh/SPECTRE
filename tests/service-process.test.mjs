@@ -8,12 +8,16 @@ import { join, resolve } from 'node:path';
 const entrypoint = resolve(import.meta.dirname, '../bin/spectre-service.mjs');
 
 function start(args, env = process.env) {
-  const child = spawn(process.execPath, [entrypoint, ...args], { stdio: ['ignore', 'pipe', 'pipe'], env });
+  const child = spawn(process.execPath, [entrypoint, ...args], { stdio: ['ignore', 'pipe', 'pipe'], env: { SPECTRE_OPERATOR_TOKEN: 'service-process-test-token', ...env } });
   let stderr = '';
   child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
   const ready = new Promise((resolveReady, reject) => {
     let output = '';
     const timer = setTimeout(() => reject(new Error(`service did not become ready: ${stderr}`)), 3000);
+    child.once('close', (code, signal) => {
+      clearTimeout(timer);
+      reject(new Error(`service exited before readiness (${code ?? signal}): ${stderr}`));
+    });
     child.stdout.setEncoding('utf8').on('data', chunk => {
       output += chunk;
       for (const line of output.split('\n').slice(0, -1)) {
@@ -31,7 +35,7 @@ function start(args, env = process.env) {
     child.once('error', reject);
   });
   const closed = new Promise(resolveClosed => child.once('close', (code, signal) => resolveClosed({ code, signal })));
-  return { child, ready, closed };
+  return { child, ready, closed, stderr: () => stderr };
 }
 
 test('M1 service process starts, serves health, and stops cleanly', async () => {
@@ -47,7 +51,7 @@ test('M1 service process starts, serves health, and stops cleanly', async () => 
 
 test('M1 service process rejects non-loopback host', async () => {
   const processHandle = start(['--host', '0.0.0.0', '--port', '0']);
-  await assert.rejects(processHandle.ready, /service did not become ready/);
+  await assert.rejects(processHandle.ready, /service exited before readiness \(1\): ERROR: service host must be loopback/);
 });
 
 test('M1 service process creates its explicit persistent store', async () => {
@@ -69,7 +73,7 @@ test('M1 service process accepts its operator token from the environment without
     assert.equal(JSON.stringify(ready).includes(operatorToken), false);
     const create = await fetch(`${ready.url}/v1/sessions`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${operatorToken}` },
       body: JSON.stringify({ project_id: 'process-operator-auth' }),
     });
     const session = await create.json();
@@ -86,4 +90,9 @@ test('M1 service process accepts its operator token from the environment without
     processHandle.child.kill('SIGTERM');
     await processHandle.closed;
   }
+});
+test('M1 service process refuses to start without an operator token', async () => {
+  const processHandle = start(['--host', '127.0.0.1', '--port', '0'], { ...process.env, SPECTRE_OPERATOR_TOKEN: '' });
+  await assert.rejects(processHandle.ready, /SPECTRE_OPERATOR_TOKEN is required/);
+  assert.deepEqual(await processHandle.closed, { code: 2, signal: null });
 });

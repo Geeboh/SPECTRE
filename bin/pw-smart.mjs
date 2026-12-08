@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { closeSync, existsSync, fstatSync, fsyncSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, fsyncSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { cpus, freemem } from 'node:os';
 import { resolve, relative } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
@@ -32,11 +32,34 @@ function atomicWrite(file, content) {
     throw err;
   }
 }
+function staleLockOwner(lockPath) {
+  let owner;
+  try { owner = JSON.parse(readFileSync(resolve(lockPath, 'owner.json'), 'utf8')); } catch { return null; }
+  if (!Number.isSafeInteger(owner?.pid) || owner.pid < 1) return null;
+  try { process.kill(owner.pid, 0); return null; } catch (err) { return err?.code === 'ESRCH' ? owner : null; }
+}
+function clearDeadRecovery(recoveryPath) {
+  let owner;
+  try { owner = JSON.parse(readFileSync(resolve(recoveryPath, 'owner.json'), 'utf8')); } catch { return false; }
+  if (!Number.isSafeInteger(owner?.pid) || owner.pid < 1) return false;
+  try { process.kill(owner.pid, 0); return false; } catch (err) {
+    if (err?.code !== 'ESRCH') return false;
+    rmSync(recoveryPath, { recursive: true, force: true });
+    return true;
+  }
+}
 function acquireRunLock() {
   const lockPath = resolve(DIR, 'run.lock');
+  const recoveryPath = resolve(DIR, 'run.lock.recovery');
   const waitBuffer = new Int32Array(new SharedArrayBuffer(4));
   const deadline = Date.now() + 120000;
   while (true) {
+    clearDeadRecovery(recoveryPath);
+    if (existsSync(recoveryPath)) {
+      if (Date.now() >= deadline) throw new Error('timed out waiting for the project run lock');
+      Atomics.wait(waitBuffer, 0, 0, 25);
+      continue;
+    }
     let owned = false;
     try {
       mkdirSync(lockPath);
@@ -49,6 +72,28 @@ function acquireRunLock() {
         throw err;
       }
       if (err?.code !== 'EEXIST') throw err;
+      const staleOwner = staleLockOwner(lockPath);
+      if (staleOwner) {
+        const claim = { pid: process.pid, id: randomUUID() };
+        const candidatePath = resolve(lockPath, `recovery-${claim.id}`);
+        try {
+          mkdirSync(candidatePath);
+          atomicWrite(resolve(candidatePath, 'owner.json'), JSON.stringify(claim));
+          renameSync(candidatePath, recoveryPath);
+          const currentOwner = staleLockOwner(lockPath);
+          if (currentOwner?.pid === staleOwner.pid && currentOwner?.startedAt === staleOwner.startedAt) {
+            rmSync(lockPath, { recursive: true, force: true });
+          }
+        } catch (recoveryError) {
+          if (!['EEXIST', 'ENOTEMPTY', 'ENOENT'].includes(recoveryError?.code)) throw recoveryError;
+        } finally {
+          rmSync(candidatePath, { recursive: true, force: true });
+          try {
+            const owner = JSON.parse(readFileSync(resolve(recoveryPath, 'owner.json'), 'utf8'));
+            if (owner.pid === claim.pid && owner.id === claim.id) rmSync(recoveryPath, { recursive: true, force: true });
+          } catch {}
+        }
+      }
       if (Date.now() >= deadline) throw new Error('timed out waiting for the project run lock');
       Atomics.wait(waitBuffer, 0, 0, 25);
     }
@@ -292,7 +337,12 @@ try {
     if (!Array.isArray(history)) throw new Error('history.json is not an array');
   }
   history.push(entry);
-  atomicWrite(historyPath, JSON.stringify(history.slice(-100),null,2)+'\n');
+  history=history.slice(-100);
+  atomicWrite(historyPath, JSON.stringify(history,null,2)+'\n');
+  const retainedRunIds = new Set(history.map(item => item.runId));
+  for (const run of readdirSync(resolve(DIR,'runs'), { withFileTypes: true })) {
+    if (run.isDirectory() && !retainedRunIds.has(run.name)) rmSync(resolve(DIR,'runs',run.name), { recursive: true, force: true });
+  }
   atomicWrite(resolve(DIR,'last-run.json'),JSON.stringify(entry,null,2)+'\n');
   if (reportInvalid) console.error('ERROR: Playwright produced an invalid or incomplete JSON report');
   else if (noExecuted) console.error('ERROR: Playwright reported no executed tests; not a passing validation');

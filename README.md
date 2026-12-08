@@ -112,7 +112,7 @@ The dashboard and loopback-only service share a private SQLite state database. T
 Save the token securely. The config stores token hashes and server-bound roles. Client-supplied role headers do not set permissions.
 The dashboard does not open a browser debug port.
 
-The loopback API supports metadata sessions and explicit Chromium sessions opened with `POST /v1/sessions` and `{"browser_engine":"chromium","browser_open":{"url":"http://127.0.0.1:3000"}}`. Read-only control discovery reports bounded controls from the main document only. Dashboard controls do not perform browser actions, and click/action API routes do not exist.
+The loopback API supports metadata sessions and explicit Chromium sessions opened with `POST /v1/sessions` and `{"browser_engine":"chromium","browser_open":{"url":"http://127.0.0.1:3000"}}`. Every write requires `Authorization: Bearer $SPECTRE_OPERATOR_TOKEN`; `spectre-service` refuses to start without that environment variable. Dashboard’s private service keeps writes disabled, and dashboard actions remain metadata-only.
 
 Back up the SQLite state database with `node bin/spectre.mjs backup --data PATH --out PATH`. The backup uses SQLite's backup API and refuses to overwrite an existing destination.
 Restore into a new path with `node bin/spectre.mjs restore --data PATH --from BACKUP`. Replacing an existing database requires a new non-overwriting `--backup PATH`.
@@ -154,7 +154,7 @@ node /path/to/omp-playwright-fast-v2/bin/pw-smart.mjs debug --lines 80
 
 ## Execution history and evidence
 
-`.playwright-fast/last-run.json` contains timings, exit code, samples, the console artifact path and Playwright's JSON summary (when produced). `.playwright-fast/last-run.console.log` retains labeled stdout/stderr from the latest run; inspect its bounded tail with `debug --lines N`. `.playwright-fast/history.json` retains the most recent 100 parseable runs. These histories are the foundation for later predictive scheduling; **v2 records measurements but does not yet reorder or shard based on historical duration**. Run output is reduced to summary and failures; inspect Playwright HTML/traces separately as configured.
+`.playwright-fast/last-run.json` contains timings, exit code, samples, the console artifact path and Playwright's JSON summary (when produced). `.playwright-fast/last-run.console.log` retains labeled stdout/stderr from the latest run; inspect its bounded tail with `debug --lines N`. `.playwright-fast/history.json` retains the most recent 100 parseable runs, and removes run directories no longer referenced by that history. Service sessions and jobs retain terminal records for 30 days by default; active records stay available. Dashboard’s retention setting updates that window.
 
 ## Important operational constraints
 

@@ -265,7 +265,7 @@ test('dashboard launcher defaults state under XDG_STATE_HOME', async () => {
   }
 });
 
-test('dashboard launcher shares persistent state with its loopback service', async () => {
+test('dashboard launcher keeps loopback service mutations protected', async () => {
   const root = await mkdtemp(join(tmpdir(), 'spectre-dashboard-shared-store-'));
   const configPath = join(root, 'dashboard-auth.json');
   const dataPath = join(root, 'state.db');
@@ -287,18 +287,9 @@ test('dashboard launcher shares persistent state with its loopback service', asy
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ project_id: 'dashboard-shared-store' }),
     });
-    assert.equal(created.status, 201);
-    const session = await created.json();
-    const overview = await fetch(`${listening.url}/v1/overview`, {
-      headers: { authorization: `Bearer ${listening.token}` },
-    });
-    assert.equal(overview.status, 200);
-    assert.deepEqual(await overview.json(), {
-      schema_version: '1.0',
-      sessions: [{ session_id: session.session_id, state: 'created', revision: 0 }],
-      jobs: [],
-      truncated: false,
-    });
+    assert.equal(created.status, 401);
+    const serviceSessions = await fetch(`http://127.0.0.1:${listening.service_port}/v1/sessions`);
+    assert.deepEqual((await serviceSessions.json()).sessions, []);
   } finally {
     await stop(handle).catch(() => {});
     await rm(root, { recursive: true, force: true });

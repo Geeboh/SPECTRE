@@ -7,7 +7,17 @@ import { test } from 'node:test';
 import { BrowserSessionManager } from '../src/browser-session.mjs';
 import { JobManager } from '../src/job-manager.mjs';
 import { SessionManager } from '../src/session-manager.mjs';
-import { startService } from '../src/service.mjs';
+import { startService as startServiceRaw } from '../src/service.mjs';
+
+const TEST_OPERATOR_TOKEN = 'service-test-operator-token';
+const startService = options => startServiceRaw({ operatorToken: TEST_OPERATOR_TOKEN, ...options });
+const fetch = (input, init = {}) => globalThis.fetch(input, {
+  ...init,
+  headers: {
+    ...(Object.keys(init.headers ?? {}).some(key => key.toLowerCase() === 'authorization') ? {} : { authorization: `Bearer ${TEST_OPERATOR_TOKEN}` }),
+    ...init.headers,
+  },
+});
 
 async function withService(run) {
   const service = await startService({ port: 0 });
@@ -525,7 +535,7 @@ test('service approval-gates opaque browser clicks and replays idempotently', as
   });
   const disabledService = await startService({ port: 0 });
   try {
-    const disabledResponse = await fetch(`${disabledService.url}/v1/sessions/no-session/browser/controls/no-control/click`, {
+    const disabledResponse = await globalThis.fetch(`${disabledService.url}/v1/sessions/no-session/browser/controls/no-control/click`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ approval: { scope: 'browser.click', confirmed: true }, revision: 0, idempotency_key: 'disabled' }),
@@ -535,7 +545,7 @@ test('service approval-gates opaque browser clicks and replays idempotently', as
 
     const create = await fetch(`${service.url}/v1/sessions`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${operatorToken}` },
       body: JSON.stringify({
         project_id: 'browser-click-project',
         allowed_origins: [fixture.origin],
@@ -558,7 +568,7 @@ test('service approval-gates opaque browser clicks and replays idempotently', as
     };
     const click = (body, token = operatorToken) => fetch(route, {
       method: 'POST',
-      headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) },
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${token ?? ''}` },
       body: JSON.stringify(body),
     });
 
@@ -625,6 +635,57 @@ test('service approval-gates opaque browser clicks and replays idempotently', as
     await disabledService.stop();
     await service.stop();
     await new Promise(resolve => fixture.server.close(resolve));
+  }
+});
+test('service evicts old settled browser actions', async () => {
+  let browserCount = 0;
+  const browserSessionManager = {
+    async open() { return { session_id: `bs_${++browserCount}` }; },
+    async clickControl() {
+      return { url: 'http://127.0.0.1:3000/', origin: 'http://127.0.0.1:3000', title: 'fixture' };
+    },
+    async closeAll() {},
+  };
+  const service = await startService({ port: 0, browserSessionManager });
+  try {
+    const created = await fetch(`${service.url}/v1/sessions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        project_id: 'settled-actions',
+        allowed_origins: ['http://127.0.0.1:3000'],
+        browser_open: { url: 'http://127.0.0.1:3000/' },
+      }),
+    });
+    assert.equal(created.status, 201);
+    const session = (await created.json()).session;
+    const route = `${service.url}/v1/sessions/${session.session_id}/browser/controls/test-control/click`;
+    let revision = session.revision;
+    let firstRequest;
+    for (let index = 0; index < 257; index++) {
+      const request = {
+        approval: { scope: 'browser.click', confirmed: true },
+        revision,
+        idempotency_key: `settled-${index}`,
+      };
+      if (index === 0) firstRequest = request;
+      const response = await fetch(route, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(request),
+      });
+      assert.equal(response.status, 200);
+      revision = (await response.json()).session.revision;
+    }
+    const evictedReplay = await fetch(route, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(firstRequest),
+    });
+    assert.equal(evictedReplay.status, 409);
+    assert.equal((await evictedReplay.json()).error.code, 'STALE_SESSION_REVISION');
+  } finally {
+    await service.stop();
   }
 });
 test('service persists failed state when browser origin is rejected', async () => {
@@ -928,3 +989,78 @@ test('service validates run profile and engine before queueing', async () => {
     }
   });
 });
+test('service requires operator authorization for run and session creation', async () => {
+  const operatorToken = 'service-operator-secret';
+  const events = [];
+  const service = await startService({ port: 0, operatorToken, onEvent: event => events.push(event) });
+  try {
+    const unauthorizedStatuses = [];
+    let sessionId;
+    let runId;
+    for (const [path, body] of [
+      ['/v1/sessions', { project_id: 'authorized-session' }],
+      ['/v1/runs', { project_id: 'authorized-run', type: 'test' }],
+    ]) {
+      const request = authorization => globalThis.fetch(`${service.url}${path}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...(authorization ? { authorization } : {}) },
+        body: JSON.stringify(body),
+      });
+      const denied = await request();
+      unauthorizedStatuses.push(denied.status);
+      const accepted = await request(`Bearer ${operatorToken}`);
+      assert.ok([201, 202].includes(accepted.status), `${path} rejected the configured operator token`);
+      const result = await accepted.json();
+      if (path === '/v1/sessions') sessionId = result.session_id;
+      else runId = result.job_id;
+    }
+    assert.ok(unauthorizedStatuses.every(status => [401, 403].includes(status)), `unauthorized creation returned ${unauthorizedStatuses}`);
+    const cancel = await globalThis.fetch(`${service.url}/v1/runs/${runId}/cancel`, { method: 'POST', body: JSON.stringify({ revision: 0 }) });
+    const close = await globalThis.fetch(`${service.url}/v1/sessions/${sessionId}/browser/close`, { method: 'POST' });
+    assert.equal(cancel.status, 401);
+    assert.equal(close.status, 401);
+    assert.ok(events.some(event => event.type === 'session.state'));
+    assert.ok(events.some(event => event.type === 'job.state'));
+  } finally {
+    await service.stop();
+  }
+
+  const unconfigured = await startServiceRaw({ port: 0 });
+  try {
+    const denied = await globalThis.fetch(`${unconfigured.url}/v1/sessions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ project_id: 'must-authenticate' }),
+    });
+    assert.equal(denied.status, 401);
+  } finally {
+    await unconfigured.stop();
+  }
+});
+test('service applies dashboard concurrency settings to queued work', async () => {
+  const jobs = new JobManager({ maxQueued: 4, maxRunning: 1 });
+  const started = [];
+  const jobExecutor = {
+    start(job) { started.push(job); },
+    cancel() {},
+    async stop() { return []; },
+  };
+  const service = await startService({ port: 0, jobManager: jobs, jobExecutor });
+  try {
+    for (let index = 0; index < 2; index++) {
+      const response = await fetch(`${service.url}/v1/runs`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ project_id: 'settings-project', project_path: process.cwd(), type: 'test', profile: 'quick', engine: 'chromium' }),
+      });
+      assert.equal(response.status, 202);
+    }
+    assert.equal(started.length, 1);
+
+    service.applySettings({ max_concurrent_jobs: 2, retention_days: 30 });
+    assert.equal(started.length, 2);
+  } finally {
+    await service.stop();
+  }
+});
+

@@ -276,7 +276,6 @@ export class PersistentStore {
   #get;
   #list;
   #records;
-  #delete;
   constructor(file) {
     this.#file = file;
     mkdirSync(dirname(file), { recursive: true });
@@ -298,7 +297,6 @@ export class PersistentStore {
       this.#get = this.#db.prepare('SELECT payload FROM records WHERE kind = ? AND id = ?');
       this.#list = this.#db.prepare('SELECT payload FROM records WHERE kind = ? ORDER BY id');
       this.#records = this.#db.prepare('SELECT kind, id, payload, updated_at FROM records ORDER BY kind, id');
-      this.#delete = this.#db.prepare('DELETE FROM records WHERE kind = ? AND updated_at < ?');
     } catch (error) {
       try { this.#db?.close(); } catch {}
       this.#db = null;
@@ -331,10 +329,16 @@ export class PersistentStore {
     return this.#records.all().map(row => ({ kind: row.kind, id: row.id, updated_at: row.updated_at, payload: JSON.parse(row.payload) }));
   }
 
-  pruneBefore(kind, before) {
+  pruneBefore(kind, before, preserveStates = [], ageField = 'updated_at') {
     required(kind, 'kind');
     required(before, 'before');
-    return Number(this.#delete.run(kind, before).changes);
+    if (!Array.isArray(preserveStates) || preserveStates.some(state => typeof state !== 'string')) throw new TypeError('preserveStates must be an array of strings');
+    if (!['updated_at', 'created_at'].includes(ageField)) throw new TypeError('ageField must be updated_at or created_at');
+    const ageExpression = ageField === 'created_at' ? "json_extract(payload, '$.created_at')" : 'updated_at';
+    const stateFilter = preserveStates.length
+      ? ` AND COALESCE(json_extract(payload, '$.state'), '') NOT IN (${preserveStates.map(() => '?').join(', ')})`
+      : '';
+    return Number(this.#db.prepare(`DELETE FROM records WHERE kind = ? AND ${ageExpression} < ?${stateFilter}`).run(kind, before, ...preserveStates).changes);
   }
 
   async backup(destination) {
@@ -353,7 +357,6 @@ export class PersistentStore {
     this.#get.close();
     this.#list.close();
     this.#records.close();
-    this.#delete.close();
     this.#db.close();
     this.#db = null;
     releaseStoreLease(this.#lease);

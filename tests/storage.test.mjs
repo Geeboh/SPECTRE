@@ -341,3 +341,24 @@ test('GA storage rejects oversized or invalid records', () => {
     rmSync(root, { recursive: true, force: true });
   }
 });
+test('storage retention preserves active records and prunes old terminal records', () => {
+  const root = mkdtempSync(join(tmpdir(), 'spectre-storage-retention-'));
+  const store = new PersistentStore(join(root, 'state.db'));
+  try {
+    store.put('job', 'j_queued', { job_id: 'j_queued', state: 'queued', created_at: '2020-01-01T00:00:00.000Z' });
+    store.put('job', 'j_done', { job_id: 'j_done', state: 'completed', created_at: '2020-01-01T00:00:00.000Z' });
+    store.put('session', 's_ready', { session_id: 's_ready', state: 'ready', created_at: '2020-01-01T00:00:00.000Z' });
+    store.put('session', 's_closed', { session_id: 's_closed', state: 'closed', created_at: '2020-01-01T00:00:00.000Z' });
+    const cutoff = new Date(Date.now() + 1000).toISOString();
+
+    assert.equal(store.pruneBefore('job', cutoff, ['queued', 'running'], 'created_at'), 1);
+    assert.equal(store.pruneBefore('session', cutoff, ['starting', 'ready', 'busy', 'closing'], 'created_at'), 1);
+    assert.equal(store.get('job', 'j_queued').state, 'queued');
+    assert.equal(store.get('session', 's_ready').state, 'ready');
+    assert.equal(store.get('job', 'j_done'), null);
+    assert.equal(store.get('session', 's_closed'), null);
+  } finally {
+    store.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});

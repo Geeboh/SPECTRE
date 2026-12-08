@@ -131,8 +131,8 @@ async function main() {
   try {
     process.umask(0o077);
     store = new PersistentStore(options.data);
-    service = await startService({ host: '127.0.0.1', port: 0, store });
-    dashboard = await startDashboard({ host, port, credentials: config.credentials, store, tls });
+    service = await startService({ host: '127.0.0.1', port: 0, store, onEvent: event => dashboard?.publishEvent(event) });
+    dashboard = await startDashboard({ host, port, credentials: config.credentials, store, tls, onSettingsChange: settings => service.applySettings(settings) });
     if (bootstrapped || rotated) await writeDashboardConfig(options.config, config, { replace: rotated });
   } catch (error) {
     if (dashboard) await dashboard.stop().catch(() => {});

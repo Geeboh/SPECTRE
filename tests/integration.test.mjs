@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, copyFileSync, rmSync, chmodSync, symlinkSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, copyFileSync, rmSync, chmodSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
@@ -194,6 +194,51 @@ test('M0 run: five concurrent runs keep distinct history evidence', async () => 
       assert.ok(id, 'missing sample identity');
       assert.match(readFileSync(join(root, entry.console), 'utf8'), new RegExp(`fixture debug stderr ${id}`));
     }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+test('run: recovers lock left by a dead process', () => {
+  const root = fixture();
+  try {
+    const lock = join(root, '.playwright-fast/run.lock');
+    mkdirSync(lock, { recursive: true });
+    writeFileSync(join(lock, 'owner.json'), JSON.stringify({ pid: 2147483647, startedAt: new Date().toISOString() }));
+    const result = spawnSync(process.execPath, [runner, 'run', '--profile', 'affected'], { cwd: root, encoding: 'utf8', timeout: 1000 });
+    assert.equal(result.status, 0, result.error?.message || result.stderr);
+    assert.equal(JSON.parse(readFileSync(join(root, '.playwright-fast/last-run.json'), 'utf8')).exitCode, 0);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+test('run: removes a recovery claim abandoned by a dead process', () => {
+  const root = fixture();
+  try {
+    const lock = join(root, '.playwright-fast/run.lock');
+    const recovery = join(root, '.playwright-fast/run.lock.recovery');
+    mkdirSync(lock, { recursive: true });
+    mkdirSync(recovery);
+    writeFileSync(join(lock, 'owner.json'), JSON.stringify({ pid: 2147483647, startedAt: new Date().toISOString() }));
+    writeFileSync(join(recovery, 'owner.json'), JSON.stringify({ pid: 2147483647 }));
+    const result = spawnSync(process.execPath, [runner, 'run', '--profile', 'affected'], { cwd: root, encoding: 'utf8', timeout: 1000 });
+    assert.equal(result.status, 0, result.error?.message || result.stderr);
+    assert.equal(existsSync(recovery), false);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('run: removes artifacts for entries dropped from bounded history', () => {
+  const root = fixture();
+  try {
+    const runs = join(root, '.playwright-fast/runs');
+    mkdirSync(runs, { recursive: true });
+    const oldHistory = Array.from({ length: 100 }, (_, index) => {
+      const runId = `old-${index}`;
+      mkdirSync(join(runs, runId));
+      return { runId, console: `.playwright-fast/runs/${runId}/console.log`, samples: [] };
+    });
+    writeFileSync(join(root, '.playwright-fast/history.json'), JSON.stringify(oldHistory));
+    const result = call(root, ['run', '--profile', 'affected']);
+    assert.equal(result.status, 0, result.stderr);
+    const retained = JSON.parse(readFileSync(join(root, '.playwright-fast/history.json'), 'utf8'));
+    assert.equal(retained.length, 100);
+    assert.deepEqual(readdirSync(runs).sort(), retained.map(entry => entry.runId).sort());
+    assert.equal(JSON.parse(readFileSync(join(root, '.playwright-fast/last-run.json'), 'utf8')).exitCode, 0);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 

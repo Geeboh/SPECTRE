@@ -14,6 +14,8 @@ const MAX_RESPONSE_BYTES = 64 * 1024;
 export const SERVICE_VERSION = '3.0.0-preview.1';
 const VALID_RUN_PROFILES = new Set(['quick', 'smoke', 'affected', 'failed', 'matrix', 'full']);
 const VALID_RUN_ENGINES = new Set(['chromium', 'firefox', 'webkit', 'all']);
+// shortcut: Replay stays process-local; persist a bounded ledger only if cross-restart replay is required.
+const MAX_BROWSER_ACTIONS = 256;
 
 function runRequest(body) {
   const profile = body.profile === undefined ? 'quick' : body.profile;
@@ -355,6 +357,13 @@ async function runBrowserClick(publicSessionId, controlRef, body, service) {
   }
 }
 
+function trimBrowserActions(service) {
+  if (service.browserActions.size <= MAX_BROWSER_ACTIONS) return;
+  for (const [key, action] of service.browserActions) {
+    if (!action.pending) service.browserActions.delete(key);
+  }
+}
+
 async function clickBrowserControl(req, res, publicSessionId, controlRef, service) {
   const body = await readJson(req);
   if (Object.keys(body).some(key => !['approval', 'revision', 'idempotency_key'].includes(key))) {
@@ -383,6 +392,7 @@ async function clickBrowserControl(req, res, publicSessionId, controlRef, servic
     return boundedJson(res, result.status, result.payload);
   }
 
+  const entry = { fingerprint, pending: true };
   const operation = runBrowserClick(publicSessionId, controlRef, body, service).catch(error => {
     const mapped = publicBrowserError(error);
     const status = errorStatus(mapped);
@@ -391,10 +401,13 @@ async function clickBrowserControl(req, res, publicSessionId, controlRef, servic
       payload: errorBody(status === 500 ? 'INTERNAL_ERROR' : mapped.code, String(mapped.message).slice(0, 256)),
     };
   });
-  service.browserActions.set(body.idempotency_key, { fingerprint, operation });
+  entry.operation = operation;
+  service.browserActions.set(body.idempotency_key, entry);
   service.pendingBrowserActions.add(operation);
   try {
     const result = await operation;
+    entry.pending = false;
+    trimBrowserActions(service);
     return boundedJson(res, result.status, result.payload);
   } finally {
     service.pendingBrowserActions.delete(operation);
@@ -455,6 +468,7 @@ async function handleRequest(req, res, service) {
     return json(res, 200, capabilityReport);
   }
   if (pathname === '/v1/runs' && req.method === 'POST') {
+    if (!operatorTokenMatches(req, service.operatorToken)) return json(res, 401, errorBody('AUTH_REQUIRED', 'operator authorization required'));
     const body = await readJson(req);
     const request = runRequest(body);
     const job = jobManager.submit({
@@ -469,6 +483,7 @@ async function handleRequest(req, res, service) {
     store?.put('job', job.job_id, job);
     service.pumpJobs();
     const current = jobManager.get(job.job_id);
+    service.emitEvent('job.state', `Job ${current.job_id} ${current.state}`);
     const result = createCommandResult({
       runId: current.job_id,
       operation: 'test',
@@ -483,12 +498,14 @@ async function handleRequest(req, res, service) {
     const jobId = decodeURIComponent(runMatch[1]);
     if (req.method === 'GET' && !pathname.endsWith('/cancel')) return json(res, 200, jobManager.get(jobId));
     if (req.method === 'POST' && pathname.endsWith('/cancel')) {
+      if (!operatorTokenMatches(req, service.operatorToken)) return json(res, 401, errorBody('AUTH_REQUIRED', 'operator authorization required'));
       const body = await readJson(req);
       const current = jobManager.get(jobId);
       if (current.revision !== body.revision) jobManager.cancel(jobId, body.revision, body.reason ?? 'user');
       if (current.state === 'running') await service.jobExecutor.cancel(jobId);
       const canceled = jobManager.cancel(jobId, body.revision, body.reason ?? 'user');
       store?.put('job', canceled.job_id, canceled);
+      service.emitEvent('job.state', `Job ${canceled.job_id} ${canceled.state}`);
       service.pumpJobs();
       return json(res, 200, canceled);
     }
@@ -507,6 +524,7 @@ async function handleRequest(req, res, service) {
   const browserCloseMatch = pathname.match(/^\/v1\/sessions\/([^/]+)\/browser\/close$/);
   if (browserCloseMatch) {
     if (req.method !== 'POST') return json(res, 405, errorBody('METHOD_NOT_ALLOWED', 'browser close supports POST'));
+    if (!operatorTokenMatches(req, service.operatorToken)) return json(res, 401, errorBody('AUTH_REQUIRED', 'operator authorization required'));
     return closeBrowserSession(req, res, browserCloseMatch[1], service);
   }
   if (pathname === '/v1/sessions') {
@@ -515,6 +533,7 @@ async function handleRequest(req, res, service) {
       return json(res, 200, { schema_version: '1.0', sessions: sessions.slice(0, 64), truncated: sessions.length > 64 });
     }
     if (req.method === 'POST') {
+      if (!operatorTokenMatches(req, service.operatorToken)) return json(res, 401, errorBody('AUTH_REQUIRED', 'operator authorization required'));
       const body = await readJson(req);
       if (Object.hasOwn(body, 'browser_open')) return openBrowserSession(res, body, service);
       const session = sessionManager.create({
@@ -526,6 +545,7 @@ async function handleRequest(req, res, service) {
         capabilities: body.capabilities,
       });
       store?.put('session', session.session_id, session);
+      service.emitEvent('session.state', `Session ${session.session_id} ${session.state}`);
       return json(res, 201, session);
     }
     return json(res, 405, errorBody('METHOD_NOT_ALLOWED', 'only GET and POST are supported'));
@@ -533,11 +553,23 @@ async function handleRequest(req, res, service) {
   return json(res, 404, errorBody('NOT_FOUND', 'route not found'));
 }
 
-export async function startService({ host = '127.0.0.1', port, capabilities, sessionManager = new SessionManager(), jobManager = new JobManager(), browserSessionManager = new BrowserSessionManager(), store, operatorToken, authorizeBrowserAction, jobExecutor, executorOptions = {} } = {}) {
+export async function startService({ host = '127.0.0.1', port, capabilities, sessionManager = new SessionManager(), jobManager = new JobManager(), browserSessionManager = new BrowserSessionManager(), store, operatorToken, authorizeBrowserAction, onEvent, retentionDays = 30, jobExecutor, executorOptions = {} } = {}) {
   if (!LOOPBACK_HOSTS.has(host)) throw new Error('service host must be loopback');
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('service port must be an integer from 0 to 65535');
   if (operatorToken !== undefined && (typeof operatorToken !== 'string' || operatorToken.trim() === '' || /\s/.test(operatorToken))) throw new Error('operatorToken must be a non-empty token without whitespace');
   if (authorizeBrowserAction !== undefined && typeof authorizeBrowserAction !== 'function') throw new Error('authorizeBrowserAction must be a function');
+  if (onEvent !== undefined && typeof onEvent !== 'function') throw new Error('onEvent must be a function');
+  if (!Number.isInteger(retentionDays) || retentionDays < 1 || retentionDays > 3650) throw new Error('retentionDays must be from 1 to 3650');
+  const pruneRecords = days => {
+    const cutoff = new Date(Date.now() - days * 86400000).toISOString();
+    sessionManager.pruneBefore(cutoff);
+    jobManager.pruneBefore(cutoff);
+    if (typeof store?.pruneBefore === 'function') {
+      store.pruneBefore('session', cutoff, ['starting', 'ready', 'busy', 'closing'], 'created_at');
+      store.pruneBefore('job', cutoff, ['queued', 'running'], 'created_at');
+    }
+  };
+  pruneRecords(retentionDays);
   if (store) {
     for (const session of store.list('session')) {
       const restored = sessionManager.restore(session);
@@ -576,6 +608,10 @@ export async function startService({ host = '127.0.0.1', port, capabilities, ses
     stopping: false,
     operatorToken,
     authorizeBrowserAction,
+    onEvent,
+    emitEvent(type, summary) {
+      try { onEvent?.({ type, summary }); } catch {}
+    },
     browserActions: new Map(),
     pendingBrowserActions: new Set(),
     pumpJobs: () => {},
@@ -586,6 +622,7 @@ export async function startService({ host = '127.0.0.1', port, capabilities, ses
       if (current.state !== 'running' || current.revision !== job.revision) return;
       const finished = jobManager.finish(job.job_id, job.revision, state, result);
       store?.put('job', finished.job_id, finished);
+      service.emitEvent('job.state', `Job ${finished.job_id} ${finished.state}`);
     } finally {
       service.pumpJobs();
     }
@@ -596,6 +633,7 @@ export async function startService({ host = '127.0.0.1', port, capabilities, ses
       const started = jobManager.startNext(executableJob);
       if (!started) return;
       store?.put('job', started.job_id, started);
+      service.emitEvent('job.state', `Job ${started.job_id} ${started.state}`);
       try {
         executor.start(started, finishJob);
       } catch (error) {
@@ -615,6 +653,14 @@ export async function startService({ host = '127.0.0.1', port, capabilities, ses
       }
     }
   };
+  service.applySettings = ({ max_concurrent_jobs: maxRunning, retention_days: days }) => {
+    jobManager.setMaxRunning(maxRunning);
+    retentionDays = days;
+    pruneRecords(retentionDays);
+    service.pumpJobs();
+  };
+  const retentionTimer = setInterval(() => pruneRecords(retentionDays), 86400000);
+  retentionTimer.unref();
   browserSessionManager.on?.('failed', browserSessionId => {
     const sessionId = [...service.browserSessions].find(([, id]) => id === browserSessionId)?.[0];
     if (!sessionId) return;
@@ -654,6 +700,7 @@ export async function startService({ host = '127.0.0.1', port, capabilities, ses
   const stop = () => {
     if (!stopPromise) {
       service.stopping = true;
+      clearInterval(retentionTimer);
       stopPromise = (async () => {
         const activeJobIds = await executor.stop();
         for (const jobId of activeJobIds) {
@@ -680,5 +727,5 @@ export async function startService({ host = '127.0.0.1', port, capabilities, ses
     }
     return stopPromise;
   };
-  return { server, url: `http://${urlHost}:${boundPort}`, stop };
+  return { server, url: `http://${urlHost}:${boundPort}`, stop, applySettings: service.applySettings };
 }

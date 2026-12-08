@@ -48,3 +48,14 @@ test('M1 session manager returns isolated list snapshots', () => {
   assert.deepEqual(current.allowed_origins, ['http://localhost:3000']);
   assert.equal(current.state, 'created');
 });
+test('session retention removes old terminal sessions but keeps live sessions', () => {
+  const manager = new SessionManager();
+  const old = { session_id: 's_old', project_id: 'project', state: 'closed', revision: 1, created_at: '2020-01-01T00:00:00.000Z', allowed_origins: [], capabilities: [] };
+  const active = { ...old, session_id: 's_active', state: 'ready' };
+  manager.restore(old);
+  manager.restore(active);
+
+  assert.equal(manager.pruneBefore('2021-01-01T00:00:00.000Z'), 1);
+  assert.equal(manager.get('s_active').state, 'ready');
+  assert.throws(() => manager.get('s_old'), error => error.code === 'SESSION_NOT_FOUND');
+});
