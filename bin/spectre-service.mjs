@@ -35,7 +35,7 @@ let service;
 let store;
 try {
   store = data ? new PersistentStore(data) : null;
-  service = await startService({ host, port, store });
+  service = await startService({ host, port, store, operatorToken: process.env.SPECTRE_OPERATOR_TOKEN || undefined });
 } catch (error) {
   console.error(`ERROR: ${error.message}`);
   store?.close();

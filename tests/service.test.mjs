@@ -15,18 +15,28 @@ async function withService(run) {
 }
 
 async function browserFixture() {
+  let clickCount = 0;
   const server = http.createServer((req, res) => {
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
     if (req.url === '/controls') {
       const extras = Array.from({ length: 70 }, (_, index) => `<button>Extra ${index}</button>`).join('');
-      res.end(`<title>service control fixture</title><button>Repeat</button><button>Repeat</button><button hidden aria-label="Hidden control"></button><button disabled>Disabled control</button><input type="checkbox" aria-label="Subscribe"><a href="/next">Continue</a><iframe title="frame" srcdoc="<button>Frame only</button>"></iframe>${extras}`);
+      res.end(`<title>service control fixture</title><button>Repeat</button><button>Repeat</button><button aria-label="Click target" onclick="location.href='/clicked'">Click target</button><button hidden aria-label="Hidden control"></button><button disabled>Disabled control</button><input type="checkbox" aria-label="Subscribe"><a href="/next">Continue</a><iframe title="frame" srcdoc="<button>Frame only</button>"></iframe>${extras}`);
+      return;
+    }
+    if (req.url === '/timeout') {
+      res.end('<title>blocked click fixture</title><style>#cover{display:none;position:fixed;inset:0;z-index:5}</style><button>Blocked click</button><div id="cover"></div><script>setTimeout(()=>document.querySelector("#cover").style.display="block",100)</script>');
+      return;
+    }
+    if (req.url === '/clicked') {
+      clickCount++;
+      res.end('<title>Click complete</title>');
       return;
     }
     res.end('<title>service browser fixture</title><main>ready</main>');
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const url = `http://127.0.0.1:${server.address().port}/`;
-  return { server, url, origin: new URL(url).origin };
+  return { server, url, origin: new URL(url).origin, get clickCount() { return clickCount; } };
 }
 
 test('M1 service returns bounded health and capability JSON', async () => {
@@ -461,6 +471,125 @@ test('service discovers bounded browser controls through the public session rout
   }
 });
 
+
+test('service approval-gates opaque browser clicks and replays idempotently', async () => {
+  const fixture = await browserFixture();
+  const operatorToken = 'spectre-operator-secret';
+  let authorizations = 0;
+  const service = await startService({
+    port: 0,
+    operatorToken,
+    authorizeBrowserAction: async request => {
+      authorizations++;
+      assert.equal(request.action, 'browser.click');
+      assert.equal(request.approval.scope, 'browser.click');
+      return true;
+    },
+  });
+  const disabledService = await startService({ port: 0 });
+  try {
+    const disabledResponse = await fetch(`${disabledService.url}/v1/sessions/no-session/browser/controls/no-control/click`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ approval: { scope: 'browser.click', confirmed: true }, revision: 0, idempotency_key: 'disabled' }),
+    });
+    assert.equal(disabledResponse.status, 403);
+    assert.equal((await disabledResponse.json()).error.code, 'APPROVAL_REQUIRED');
+
+    const create = await fetch(`${service.url}/v1/sessions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        project_id: 'browser-click-project',
+        allowed_origins: [fixture.origin],
+        browser_open: { url: `${fixture.url}controls` },
+      }),
+    });
+    const created = await create.json();
+    const discover = await fetch(`${service.url}/v1/sessions/${created.session.session_id}/browser/controls/discover`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ revision: created.session.revision }),
+    });
+    const discovery = await discover.json();
+    const control = discovery.controls.find(item => item.accessible_name === 'Click target');
+    const route = `${service.url}/v1/sessions/${created.session.session_id}/browser/controls/${control.control_ref}/click`;
+    const requestBody = {
+      approval: { scope: 'browser.click', confirmed: true },
+      revision: created.session.revision,
+      idempotency_key: 'click-once',
+    };
+    const click = (body, token = operatorToken) => fetch(route, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) },
+      body: JSON.stringify(body),
+    });
+
+    for (const token of [null, 'wrong-token']) {
+      const denied = await click(requestBody, token);
+      assert.equal(denied.status, 403);
+      assert.equal((await denied.json()).error.code, 'APPROVAL_REQUIRED');
+    }
+    const missingApproval = await click({ revision: requestBody.revision, idempotency_key: 'no-approval' });
+    assert.equal(missingApproval.status, 403);
+    assert.equal((await missingApproval.json()).error.code, 'APPROVAL_REQUIRED');
+    const extraField = await click({ ...requestBody, selector: 'button' });
+    assert.equal(extraField.status, 400);
+    assert.equal((await extraField.json()).error.code, 'INVALID_INPUT');
+    const invalidRevision = await click({ ...requestBody, revision: -1 });
+    assert.equal(invalidRevision.status, 400);
+    assert.equal((await invalidRevision.json()).error.code, 'INVALID_INPUT');
+    const missingKey = await click({ approval: requestBody.approval, revision: requestBody.revision });
+    assert.equal(missingKey.status, 400);
+    assert.equal((await missingKey.json()).error.code, 'INVALID_INPUT');
+    assert.equal(authorizations, 0);
+
+    const response = await click(requestBody);
+    const result = await response.json();
+    assert.equal(response.status, 200);
+    assert.equal(result.schema_version, '1.0');
+    assert.equal(result.action.kind, 'browser.click');
+    assert.equal(result.action.status, 'completed');
+    assert.equal(result.action.control_ref, control.control_ref);
+    assert.equal(result.session.state, 'ready');
+    assert.equal(result.session.revision, created.session.revision + 2);
+    assert.deepEqual(result.observation, { url: `${fixture.url}clicked`, origin: fixture.origin, title: 'Click complete' });
+    assert.equal(result.truncated, false);
+    assert.equal(JSON.stringify(result).includes('bs_'), false);
+    assert.equal(JSON.stringify(result).includes('selector'), false);
+    assert.equal(JSON.stringify(result).includes(operatorToken), false);
+    assert.equal(JSON.stringify(result).includes('Click complete</title>'), false);
+    assert.equal(fixture.clickCount, 1);
+    assert.equal(authorizations, 1);
+
+    const replay = await click(requestBody);
+    assert.equal(replay.status, 200);
+    assert.deepEqual(await replay.json(), result);
+    assert.equal(fixture.clickCount, 1);
+    assert.equal(authorizations, 1);
+
+    const repeatControl = discovery.controls.find(item => item.accessible_name === 'Repeat');
+    const conflicting = await fetch(`${service.url}/v1/sessions/${created.session.session_id}/browser/controls/${repeatControl.control_ref}/click`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${operatorToken}` },
+      body: JSON.stringify(requestBody),
+    });
+    assert.equal(conflicting.status, 409);
+    assert.equal((await conflicting.json()).error.code, 'IDEMPOTENCY_KEY_CONFLICT');
+
+    const stale = await fetch(route, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${operatorToken}` },
+      body: JSON.stringify({ ...requestBody, revision: result.session.revision, idempotency_key: 'stale-ref' }),
+    });
+    assert.equal(stale.status, 409);
+    assert.equal((await stale.json()).error.code, 'STALE_REFERENCE');
+  } finally {
+    await disabledService.stop();
+    await service.stop();
+    await new Promise(resolve => fixture.server.close(resolve));
+  }
+});
 test('service persists failed state when browser origin is rejected', async () => {
   await withService(async ({ url }) => {
     const response = await fetch(`${url}/v1/sessions`, {

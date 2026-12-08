@@ -7,8 +7,8 @@ import { join, resolve } from 'node:path';
 
 const entrypoint = resolve(import.meta.dirname, '../bin/spectre-service.mjs');
 
-function start(args) {
-  const child = spawn(process.execPath, [entrypoint, ...args], { stdio: ['ignore', 'pipe', 'pipe'] });
+function start(args, env = process.env) {
+  const child = spawn(process.execPath, [entrypoint, ...args], { stdio: ['ignore', 'pipe', 'pipe'], env });
   let stderr = '';
   child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
   const ready = new Promise((resolveReady, reject) => {
@@ -59,4 +59,31 @@ test('M1 service process creates its explicit persistent store', async () => {
   assert.deepEqual(await processHandle.closed, { code: 0, signal: null });
   assert.equal(existsSync(data), true);
   rmSync(root, { recursive: true, force: true });
+});
+
+test('M1 service process accepts its operator token from the environment without printing it', async () => {
+  const operatorToken = 'process-operator-secret';
+  const processHandle = start(['--host', '127.0.0.1', '--port', '0'], { ...process.env, SPECTRE_OPERATOR_TOKEN: operatorToken });
+  try {
+    const ready = await processHandle.ready;
+    assert.equal(JSON.stringify(ready).includes(operatorToken), false);
+    const create = await fetch(`${ready.url}/v1/sessions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ project_id: 'process-operator-auth' }),
+    });
+    const session = await create.json();
+    const response = await fetch(`${ready.url}/v1/sessions/${session.session_id}/browser/controls/not-a-control/click`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${operatorToken}` },
+      body: JSON.stringify({ approval: { scope: 'browser.click', confirmed: true }, revision: session.revision, idempotency_key: 'environment-token' }),
+    });
+    assert.equal(response.status, 409);
+    const result = await response.json();
+    assert.equal(result.error.code, 'BROWSER_SESSION_UNAVAILABLE');
+    assert.equal(JSON.stringify(result).includes(operatorToken), false);
+  } finally {
+    processHandle.child.kill('SIGTERM');
+    await processHandle.closed;
+  }
 });

@@ -4,11 +4,17 @@ import { test } from 'node:test';
 import { BrowserSessionManager } from '../src/browser-session.mjs';
 
 async function fixtureServer() {
+  let clickCount = 0;
   const server = http.createServer((req, res) => {
     if (req.url === '/controls') {
       const extras = Array.from({ length: 70 }, (_, index) => `<button>Extra ${index}</button>`).join('');
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
-      res.end(`<title>SPECTRE control fixture</title><button>Repeat</button><button>Repeat</button><button hidden aria-label="Hidden control"></button><button disabled>Disabled control</button><input type="checkbox" aria-label="Subscribe"><a href="/next">Continue</a><iframe title="frame" srcdoc="<button>Frame only</button>"></iframe><button aria-label="${'N'.repeat(300)}"></button>${extras}`);
+      res.end(`<title>SPECTRE control fixture</title><button>Repeat</button><button>Repeat</button><button aria-label="Click target" onclick="location.href='/clicked'">Click target</button><button hidden aria-label="Hidden control"></button><button disabled>Disabled control</button><input type="checkbox" aria-label="Subscribe"><a href="/next">Continue</a><iframe title="frame" srcdoc="<button>Frame only</button>"></iframe><button aria-label="${'N'.repeat(300)}"></button>${extras}`);
+      return;
+    }
+    if (req.url === '/clicked') {
+      clickCount++;
+      res.end('<title>Click complete</title>');
       return;
     }
     if (req.url === '/api/data') {
@@ -22,7 +28,7 @@ async function fixtureServer() {
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const address = server.address();
   const url = `http://127.0.0.1:${address.port}/`;
-  return { server, url, origin: new URL(url).origin };
+  return { server, url, origin: new URL(url).origin, get clickCount() { return clickCount; } };
 }
 
 test('M2 browser session discovers bounded main-frame controls', async () => {
@@ -69,6 +75,32 @@ test('M2 browser session discovers bounded main-frame controls', async () => {
   }
 });
 
+
+test('M2 browser session clicks only a discovered element and consumes its references', async () => {
+  const fixture = await fixtureServer();
+  const manager = new BrowserSessionManager();
+  let session;
+  try {
+    session = await manager.open({ url: `${fixture.url}controls`, allowedOrigins: [fixture.origin] });
+    let discovery = await manager.discoverControls(session.session_id);
+    const hidden = discovery.controls.find(control => !control.visible);
+    await assert.rejects(() => manager.clickControl(session.session_id, hidden.control_ref), error => error.code === 'CONTROL_NOT_ACTIONABLE');
+
+    discovery = await manager.discoverControls(session.session_id);
+    const disabled = discovery.controls.find(control => control.disabled);
+    await assert.rejects(() => manager.clickControl(session.session_id, disabled.control_ref), error => error.code === 'CONTROL_NOT_ACTIONABLE');
+
+    discovery = await manager.discoverControls(session.session_id);
+    const target = discovery.controls.find(control => control.accessible_name === 'Click target');
+    const observation = await manager.clickControl(session.session_id, target.control_ref);
+    assert.deepEqual(observation, { url: `${fixture.url}clicked`, origin: fixture.origin, title: 'Click complete' });
+    assert.equal(fixture.clickCount, 1);
+    await assert.rejects(() => manager.clickControl(session.session_id, target.control_ref), error => error.code === 'STALE_REFERENCE');
+  } finally {
+    if (session) await manager.close(session.session_id).catch(() => {});
+    await new Promise(resolve => fixture.server.close(resolve));
+  }
+});
 test('M2 browser session opens, inspects, and closes an allowlisted Chromium page', async () => {
   const fixture = await fixtureServer();
   const manager = new BrowserSessionManager();

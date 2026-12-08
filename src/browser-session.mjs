@@ -8,6 +8,7 @@ const MAX_CONSOLE_MESSAGES = 64;
 const MAX_NETWORK_EVENTS = 128;
 const CLOSE_TIMEOUT_MS = 5000;
 const OPEN_TIMEOUT_MS = 30_000;
+const ACTION_TIMEOUT_MS = 5000;
 const MAX_CONTROL_COUNT = 64;
 const CONTROL_SELECTOR = 'button, [role="button"], input[type="button"], input[type="submit"], input[type="reset"], input[type="checkbox"], input[type="radio"], select, textarea, a[href]';
 
@@ -56,14 +57,22 @@ export class BrowserSessionManager extends EventEmitter {
   constructor() {
     super();
   }
+  #clearControlRefs(item, dispose = true) {
+    if (dispose) {
+      for (const reference of item.controlRefs.values()) void reference.element.dispose().catch(() => {});
+    }
+    item.controlRefs.clear();
+  }
 
   #fail(item, code = 'BROWSER_DISCONNECTED') {
     if (!['starting', 'ready'].includes(item.session.state)) return;
+    this.#clearControlRefs(item);
     item.session = { ...item.session, state: 'failed', revision: item.session.revision + 1 };
     const { context, browser } = item;
     item.context = item.browser = item.page = null;
-    void closeResources(context, browser);
+    item.failureClosePromise = closeResources(context, browser);
     this.emit('failed', item.session.session_id, code);
+    return item.failureClosePromise;
   }
 
   #assertAllowed(item) {
@@ -120,6 +129,9 @@ export class BrowserSessionManager extends EventEmitter {
       consoleTruncated: false,
       networkEvents: [],
       networkTruncated: false,
+      controlRefs: new Map(),
+      documentGeneration: 0,
+      failureClosePromise: null,
     };
     const cleanup = () => {
       if (!cleanupPromise) cleanupPromise = closeResources(context, browser);
@@ -141,6 +153,12 @@ export class BrowserSessionManager extends EventEmitter {
       page = await context.newPage();
       item.page = page;
       browser.on('disconnected', () => this.#fail(item));
+      page.on('framenavigated', frame => {
+        if (frame === page.mainFrame()) {
+          item.documentGeneration++;
+          this.#clearControlRefs(item, false);
+        }
+      });
       page.on('close', () => this.#fail(item));
       throwIfAborted(signal);
       if (item.session.state === 'failed') throw browserError('BROWSER_DISCONNECTED', 'browser session became unavailable during startup');
@@ -191,25 +209,33 @@ export class BrowserSessionManager extends EventEmitter {
     }
   }
 
-  async discoverControls(sessionId, { limit = MAX_CONTROL_COUNT } = {}) {
+  async discoverControls(sessionId, { limit = MAX_CONTROL_COUNT, publicSessionId = sessionId } = {}) {
     const item = this.#sessions.get(sessionId);
     if (!item) throw browserError('SESSION_NOT_FOUND', `session ${sessionId} was not found`);
     if (!Number.isInteger(limit) || limit < 1 || limit > MAX_CONTROL_COUNT) throw browserError('INVALID_INPUT', 'control limit must be an integer from 1 to 64');
     this.#assertAllowed(item);
+    this.#clearControlRefs(item);
 
-    const matches = item.page.locator(CONTROL_SELECTOR);
+    const page = item.page;
+    const pageUrl = page.url();
+    const pageOrigin = new URL(pageUrl).origin;
+    const generation = item.documentGeneration;
+    const matches = page.locator(CONTROL_SELECTOR);
     const controls = [];
+    const pendingReferences = [];
     let truncated = false;
     try {
       const count = await matches.count();
       truncated = count > limit;
       for (let index = 0; index < Math.min(count, limit); index++) {
         const locator = matches.nth(index);
+        const element = await locator.elementHandle();
+        if (!element) throw browserError('STALE_REFERENCE', 'control changed during discovery');
         const [visible, enabled, snapshot, metadata] = await Promise.all([
           locator.isVisible(),
           locator.isEnabled(),
           locator.ariaSnapshot(),
-          locator.evaluate(element => {
+          element.evaluate(element => {
             const type = element.getAttribute('type')?.toLowerCase();
             let kind = 'button';
             if (element.localName === 'a') kind = 'link';
@@ -222,6 +248,14 @@ export class BrowserSessionManager extends EventEmitter {
         const name = controlName(snapshot, metadata.name);
         if (name.length > 256) truncated = true;
         const control_ref = randomUUID();
+        pendingReferences.push([control_ref, {
+          publicSessionId,
+          page,
+          url: pageUrl,
+          origin: pageOrigin,
+          generation,
+          element,
+        }]);
         controls.push({
           control_ref,
           kind: metadata.kind,
@@ -232,18 +266,98 @@ export class BrowserSessionManager extends EventEmitter {
         });
       }
 
-      const url = item.page.url();
-      const title = await item.page.title();
+      const url = page.url();
+      const title = await page.title();
       if (url.length > MAX_TEXT || title.length > MAX_TEXT) truncated = true;
       this.#assertAllowed(item);
+      if (item.page !== page || item.documentGeneration !== generation || url !== pageUrl) {
+        throw browserError('STALE_REFERENCE', 'page changed while controls were discovered');
+      }
+      for (const [controlRef, reference] of pendingReferences) item.controlRefs.set(controlRef, reference);
       return {
         page: { url: url.slice(0, MAX_TEXT), origin: new URL(url).origin, title: title.slice(0, MAX_TEXT) },
         controls,
         truncated,
       };
     } catch (error) {
+      for (const [, reference] of pendingReferences) void reference.element.dispose().catch(() => {});
+      if (error.code === 'UNTRUSTED_ORIGIN') throw error;
       if (item.session.state !== 'ready' || !item.page || item.page.isClosed()) throw browserError('SESSION_CLOSED', `session ${sessionId} is not ready`);
       throw error;
+    }
+  }
+
+  async clickControl(sessionId, controlRef, { publicSessionId = sessionId } = {}) {
+    const item = this.#sessions.get(sessionId);
+    if (!item) throw browserError('SESSION_NOT_FOUND', `session ${sessionId} was not found`);
+    let timer;
+    let activeReference;
+    try {
+      this.#assertAllowed(item);
+      activeReference = item.controlRefs.get(controlRef);
+      const page = item.page;
+      const url = page.url();
+      if (!activeReference || activeReference.publicSessionId !== publicSessionId || activeReference.page !== page ||
+          activeReference.generation !== item.documentGeneration || activeReference.url !== url ||
+          activeReference.origin !== new URL(url).origin) {
+        throw browserError('STALE_REFERENCE', 'control reference is stale');
+      }
+
+      const attempt = async () => {
+        let connected;
+        try {
+          connected = await activeReference.element.evaluate(element => element.isConnected && element.ownerDocument === document);
+        } catch {
+          throw browserError('STALE_REFERENCE', 'control reference is stale');
+        }
+        if (!connected) throw browserError('STALE_REFERENCE', 'control reference is stale');
+        let visible;
+        let enabled;
+        try {
+          [visible, enabled] = await Promise.all([activeReference.element.isVisible(), activeReference.element.isEnabled()]);
+        } catch {
+          throw browserError('STALE_REFERENCE', 'control reference is stale');
+        }
+        if (!visible || !enabled) throw browserError('CONTROL_NOT_ACTIONABLE', 'control is hidden or disabled');
+        await activeReference.element.click({ timeout: ACTION_TIMEOUT_MS });
+        this.#assertAllowed(item);
+        const finalUrl = page.url();
+        const title = await page.title();
+        this.#assertAllowed(item);
+        return {
+          url: finalUrl.slice(0, MAX_TEXT),
+          origin: new URL(finalUrl).origin,
+          title: title.slice(0, MAX_TEXT),
+        };
+      };
+      const timeout = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(browserError('ACTION_TIMEOUT', 'browser click exceeded 5 seconds')), ACTION_TIMEOUT_MS);
+      });
+      try {
+        return await Promise.race([attempt(), timeout]);
+      } catch (error) {
+        if (error.code === 'UNTRUSTED_ORIGIN') {
+          await item.failureClosePromise;
+          throw error;
+        }
+        if (error.code === 'ACTION_TIMEOUT' || error.name === 'TimeoutError') {
+          await (item.failureClosePromise ?? this.#fail(item, 'ACTION_TIMEOUT'));
+          throw browserError('ACTION_TIMEOUT', 'browser click exceeded 5 seconds');
+        }
+        if (['STALE_REFERENCE', 'CONTROL_NOT_ACTIONABLE', 'SESSION_CLOSED'].includes(error.code)) throw error;
+        const message = String(error.message);
+        if (/detached|not attached/i.test(message)) throw browserError('STALE_REFERENCE', 'control reference is stale');
+        if (/not visible|not enabled/i.test(message)) throw browserError('CONTROL_NOT_ACTIONABLE', 'control is hidden or disabled');
+        if (item.session.state !== 'ready' || !item.page || item.page.isClosed()) {
+          throw browserError('SESSION_CLOSED', `session ${sessionId} is not ready`);
+        }
+        await (item.failureClosePromise ?? this.#fail(item, 'BROWSER_ACTION_FAILED'));
+        throw browserError('BROWSER_ACTION_FAILED', 'browser click failed');
+      }
+    } finally {
+      clearTimeout(timer);
+      this.#clearControlRefs(item);
+      if (activeReference) void activeReference.element.dispose().catch(() => {});
     }
   }
 
@@ -312,6 +426,7 @@ export class BrowserSessionManager extends EventEmitter {
     const item = this.#sessions.get(sessionId);
     if (!item) throw browserError('SESSION_NOT_FOUND', `session ${sessionId} was not found`);
     if (item.session.state === 'closed') return copy(item.session);
+    this.#clearControlRefs(item);
     if (item.closePromise) {
       await item.closePromise;
       return copy(item.session);

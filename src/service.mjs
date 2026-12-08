@@ -1,3 +1,4 @@
+import { randomUUID, timingSafeEqual } from 'node:crypto';
 import http from 'node:http';
 import { createCapabilityReport, createCommandResult } from './contracts.mjs';
 import { JobManager } from './job-manager.mjs';
@@ -47,6 +48,15 @@ function browserOpenUrl(value) {
     throw serviceError('INVALID_INPUT', 'browser_open must contain only a non-empty url');
   }
   return value.url;
+}
+function operatorTokenMatches(req, operatorToken) {
+  const match = typeof req.headers.authorization === 'string'
+    ? req.headers.authorization.match(/^Bearer ([^\s]+)$/i)
+    : null;
+  if (!operatorToken || !match) return false;
+  const provided = Buffer.from(match[1]);
+  const expected = Buffer.from(operatorToken);
+  return provided.length === expected.length && timingSafeEqual(provided, expected);
 }
 
 
@@ -212,7 +222,7 @@ async function discoverBrowserControls(req, res, publicSessionId, service) {
   if (!browserSessionId) throw serviceError('BROWSER_SESSION_UNAVAILABLE', 'browser session is unavailable');
   let discovery;
   try {
-    discovery = await service.browserSessionManager.discoverControls(browserSessionId, { limit: body.limit });
+    discovery = await service.browserSessionManager.discoverControls(browserSessionId, { limit: body.limit, publicSessionId });
   } catch (error) {
     throw publicBrowserError(error);
   }
@@ -237,12 +247,141 @@ async function discoverBrowserControls(req, res, publicSessionId, service) {
   });
 }
 
+async function runBrowserClick(publicSessionId, controlRef, body, service) {
+  if (service.stopping) throw serviceError('REQUEST_ABORTED', 'service is stopping');
+  let current;
+  try {
+    current = service.sessionManager.get(publicSessionId);
+  } catch (error) {
+    throw publicBrowserError(error);
+  }
+  if (body.revision !== current.revision) throw serviceError('STALE_SESSION_REVISION', `session ${publicSessionId} revision is ${current.revision}`);
+  if (!current.browser_backed) throw serviceError('BROWSER_SESSION_UNAVAILABLE', 'session is not browser-backed');
+  if (current.state !== 'ready') throw serviceError('SESSION_BUSY', 'browser session is not ready');
+  const browserSessionId = service.browserSessions.get(publicSessionId);
+  if (!browserSessionId) throw serviceError('BROWSER_SESSION_UNAVAILABLE', 'browser session is unavailable');
+
+  if (service.authorizeBrowserAction) {
+    let authorized = false;
+    try {
+      authorized = await service.authorizeBrowserAction({
+        action: 'browser.click',
+        session: current,
+        control_ref: controlRef,
+        revision: body.revision,
+        approval: body.approval,
+      });
+    } catch {}
+    if (authorized !== true) throw serviceError('APPROVAL_REQUIRED', 'browser click was not approved');
+  }
+  if (service.stopping) throw serviceError('REQUEST_ABORTED', 'service is stopping');
+  try {
+    current = service.sessionManager.get(publicSessionId);
+  } catch (error) {
+    throw publicBrowserError(error);
+  }
+  if (current.revision !== body.revision) throw serviceError('STALE_SESSION_REVISION', `session ${publicSessionId} revision is ${current.revision}`);
+  if (current.state !== 'ready') throw serviceError('SESSION_BUSY', 'browser session is not ready');
+
+  const busy = service.sessionManager.transition(publicSessionId, current.revision, 'busy');
+  try {
+    service.store?.put('session', publicSessionId, busy);
+  } catch (error) {
+    const latest = service.sessionManager.get(publicSessionId);
+    if (latest.state === 'busy') {
+      const ready = service.sessionManager.transition(publicSessionId, latest.revision, 'ready');
+      try {
+        service.store?.put('session', publicSessionId, ready);
+      } catch {}
+    }
+    throw error;
+  }
+
+  try {
+    const observation = await service.browserSessionManager.clickControl(browserSessionId, controlRef, { publicSessionId });
+    let latest = service.sessionManager.get(publicSessionId);
+    if (latest.state !== 'busy') throw serviceError('BROWSER_SESSION_UNAVAILABLE', 'browser session is unavailable');
+    latest = service.sessionManager.transition(publicSessionId, latest.revision, 'ready');
+    service.store?.put('session', publicSessionId, latest);
+    return {
+      status: 200,
+      payload: {
+        schema_version: '1.0',
+        action: { action_id: randomUUID(), kind: 'browser.click', status: 'completed', control_ref: controlRef },
+        session: { session_id: latest.session_id, state: latest.state, revision: latest.revision },
+        observation,
+        truncated: false,
+      },
+    };
+  } catch (error) {
+    try {
+      const latest = service.sessionManager.get(publicSessionId);
+      if (latest.state === 'busy') {
+        const terminal = ['UNTRUSTED_ORIGIN', 'ACTION_TIMEOUT', 'BROWSER_ACTION_FAILED', 'BROWSER_DISCONNECTED', 'BROWSER_CLOSE_FAILED'].includes(error.code);
+        const next = service.sessionManager.transition(publicSessionId, latest.revision, terminal ? 'failed' : 'ready');
+        try {
+          service.store?.put('session', publicSessionId, next);
+        } catch {}
+      }
+    } catch {}
+    throw publicBrowserError(error);
+  }
+}
+
+async function clickBrowserControl(req, res, publicSessionId, controlRef, service) {
+  const body = await readJson(req);
+  if (Object.keys(body).some(key => !['approval', 'revision', 'idempotency_key'].includes(key))) {
+    throw serviceError('INVALID_INPUT', 'browser click accepts only approval, revision, and idempotency_key');
+  }
+  if (!Number.isInteger(body.revision) || body.revision < 0) throw serviceError('INVALID_INPUT', 'revision must be a non-negative integer');
+  if (typeof body.idempotency_key !== 'string' || body.idempotency_key.trim() === '' || body.idempotency_key.length > 128) {
+    throw serviceError('INVALID_INPUT', 'idempotency_key must be a non-empty string of at most 128 characters');
+  }
+  if (body.approval !== undefined && body.approval !== null && typeof body.approval === 'object' && !Array.isArray(body.approval) &&
+      Object.keys(body.approval).some(key => !['scope', 'confirmed'].includes(key))) {
+    throw serviceError('INVALID_INPUT', 'approval accepts only scope and confirmed');
+  }
+  if (!body.approval || typeof body.approval !== 'object' || Array.isArray(body.approval) ||
+      body.approval.scope !== 'browser.click' || body.approval.confirmed !== true ||
+      !operatorTokenMatches(req, service.operatorToken)) {
+    throw serviceError('APPROVAL_REQUIRED', 'browser click requires operator approval');
+  }
+  if (service.stopping) throw serviceError('REQUEST_ABORTED', 'service is stopping');
+
+  const fingerprint = JSON.stringify([publicSessionId, controlRef, body.revision, body.approval.scope, body.approval.confirmed]);
+  const previous = service.browserActions.get(body.idempotency_key);
+  if (previous) {
+    if (previous.fingerprint !== fingerprint) throw serviceError('IDEMPOTENCY_KEY_CONFLICT', 'idempotency_key was already used for a different browser action');
+    const result = await previous.operation;
+    return boundedJson(res, result.status, result.payload);
+  }
+
+  const operation = runBrowserClick(publicSessionId, controlRef, body, service).catch(error => {
+    const mapped = publicBrowserError(error);
+    const status = errorStatus(mapped);
+    return {
+      status,
+      payload: errorBody(status === 500 ? 'INTERNAL_ERROR' : mapped.code, String(mapped.message).slice(0, 256)),
+    };
+  });
+  service.browserActions.set(body.idempotency_key, { fingerprint, operation });
+  service.pendingBrowserActions.add(operation);
+  try {
+    const result = await operation;
+    return boundedJson(res, result.status, result.payload);
+  } finally {
+    service.pendingBrowserActions.delete(operation);
+  }
+}
+
 function errorStatus(error) {
   if (error.code === 'BODY_TOO_LARGE') return 413;
+  if (error.code === 'APPROVAL_REQUIRED') return 403;
+  if (error.code === 'ACTION_TIMEOUT') return 504;
   if (['INVALID_INPUT', 'INVALID_SESSION', 'INVALID_JOB', 'INVALID_JOB_TRANSITION', 'STALE_JOB_REVISION', 'UNTRUSTED_ORIGIN', 'UNSUPPORTED_CAPABILITY'].includes(error.code)) return 400;
   if (['JOB_NOT_FOUND', 'SESSION_NOT_FOUND'].includes(error.code)) return 404;
-  if (['STALE_SESSION_REVISION', 'INVALID_SESSION_TRANSITION', 'SESSION_CLOSED', 'BROWSER_SESSION_UNAVAILABLE', 'REQUEST_ABORTED'].includes(error.code)) return 409;
-  if (['BROWSER_LAUNCH_FAILED', 'BROWSER_CLOSE_FAILED', 'BROWSER_DISCONNECTED', 'RESPONSE_TOO_LARGE'].includes(error.code)) return 502;
+  if (['STALE_SESSION_REVISION', 'INVALID_SESSION_TRANSITION', 'SESSION_CLOSED', 'SESSION_BUSY', 'STALE_REFERENCE', 'CONTROL_NOT_ACTIONABLE', 'IDEMPOTENCY_KEY_CONFLICT', 'BROWSER_SESSION_UNAVAILABLE', 'REQUEST_ABORTED'].includes(error.code)) return 409;
+  if (['BROWSER_LAUNCH_FAILED', 'BROWSER_CLOSE_FAILED', 'BROWSER_DISCONNECTED', 'BROWSER_ACTION_FAILED', 'RESPONSE_TOO_LARGE'].includes(error.code)) return 502;
   return 500;
 }
 
@@ -313,6 +452,11 @@ async function handleRequest(req, res, service) {
     }
     return json(res, 405, errorBody('METHOD_NOT_ALLOWED', 'run supports GET and POST cancel'));
   }
+  const browserControlClickMatch = pathname.match(/^\/v1\/sessions\/([^/]+)\/browser\/controls\/([^/]+)\/click$/);
+  if (browserControlClickMatch) {
+    if (req.method !== 'POST') return json(res, 405, errorBody('METHOD_NOT_ALLOWED', 'browser control click supports POST'));
+    return clickBrowserControl(req, res, browserControlClickMatch[1], browserControlClickMatch[2], service);
+  }
   const browserControlsMatch = pathname.match(/^\/v1\/sessions\/([^/]+)\/browser\/controls\/discover$/);
   if (browserControlsMatch) {
     if (req.method !== 'POST') return json(res, 405, errorBody('METHOD_NOT_ALLOWED', 'browser control discovery supports POST'));
@@ -347,9 +491,11 @@ async function handleRequest(req, res, service) {
   return json(res, 404, errorBody('NOT_FOUND', 'route not found'));
 }
 
-export async function startService({ host = '127.0.0.1', port, capabilities, sessionManager = new SessionManager(), jobManager = new JobManager(), browserSessionManager = new BrowserSessionManager(), store } = {}) {
+export async function startService({ host = '127.0.0.1', port, capabilities, sessionManager = new SessionManager(), jobManager = new JobManager(), browserSessionManager = new BrowserSessionManager(), store, operatorToken, authorizeBrowserAction } = {}) {
   if (!LOOPBACK_HOSTS.has(host)) throw new Error('service host must be loopback');
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('service port must be an integer from 0 to 65535');
+  if (operatorToken !== undefined && (typeof operatorToken !== 'string' || operatorToken.trim() === '' || /\s/.test(operatorToken))) throw new Error('operatorToken must be a non-empty token without whitespace');
+  if (authorizeBrowserAction !== undefined && typeof authorizeBrowserAction !== 'function') throw new Error('authorizeBrowserAction must be a function');
   if (store) {
     for (const session of store.list('session')) {
       const restored = sessionManager.restore(session);
@@ -384,6 +530,10 @@ export async function startService({ host = '127.0.0.1', port, capabilities, ses
     capabilityReport,
     store,
     stopping: false,
+    operatorToken,
+    authorizeBrowserAction,
+    browserActions: new Map(),
+    pendingBrowserActions: new Set(),
   };
   browserSessionManager.on?.('failed', browserSessionId => {
     const sessionId = [...service.browserSessions].find(([, id]) => id === browserSessionId)?.[0];
@@ -391,7 +541,7 @@ export async function startService({ host = '127.0.0.1', port, capabilities, ses
     service.browserSessions.delete(sessionId);
     try {
       const current = sessionManager.get(sessionId);
-      if (!['starting', 'ready'].includes(current.state)) return;
+      if (!['starting', 'ready', 'busy'].includes(current.state)) return;
       const failed = sessionManager.transition(sessionId, current.revision, 'failed');
       store?.put('session', sessionId, failed);
     } catch {}
@@ -425,7 +575,8 @@ export async function startService({ host = '127.0.0.1', port, capabilities, ses
       service.stopping = true;
       stopPromise = (async () => {
         for (const controller of service.activeBrowserOpens) controller.abort();
-        await Promise.allSettled([...service.pendingBrowserOpens]);
+        service.browserActions.clear();
+        await Promise.allSettled([...service.pendingBrowserActions, ...service.pendingBrowserOpens]);
         try {
           await browserSessionManager.closeAll();
         } finally {
