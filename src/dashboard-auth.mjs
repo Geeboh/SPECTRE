@@ -1,5 +1,6 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { link, lstat, mkdir, open, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
 
@@ -84,20 +85,42 @@ export function credentialForDashboardToken(credentials, token) {
   return null;
 }
 
+function assertPrivatePermissions(stats, message) {
+  if (process.platform !== 'win32' && (stats.mode & 0o077)) throw new Error(message);
+}
+
 export async function readDashboardConfig(path) {
-  const config = JSON.parse(await readFile(path, 'utf8'));
-  return validateDashboardConfig(config);
+  const fileInfo = await lstat(path);
+  if (!fileInfo.isFile()) throw new Error('invalid dashboard auth config file');
+  assertPrivatePermissions(fileInfo, 'dashboard auth config file permissions must be private');
+  const directoryInfo = await lstat(dirname(path));
+  if (!directoryInfo.isDirectory()) throw new Error('invalid dashboard auth config directory');
+  assertPrivatePermissions(directoryInfo, 'dashboard auth config directory permissions must be private');
+  const file = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  try {
+    const openedInfo = await file.stat();
+    if (!openedInfo.isFile() || openedInfo.dev !== fileInfo.dev || openedInfo.ino !== fileInfo.ino) {
+      throw new Error('invalid dashboard auth config file');
+    }
+    assertPrivatePermissions(openedInfo, 'dashboard auth config file permissions must be private');
+    return validateDashboardConfig(JSON.parse(await file.readFile('utf8')));
+  } finally {
+    await file.close();
+  }
 }
 
 export async function writeDashboardConfig(path, config) {
   validateDashboardConfig(config);
-  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+  const directory = dirname(path);
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  const directoryInfo = await lstat(directory);
+  if (!directoryInfo.isDirectory()) throw new Error('invalid dashboard auth config directory');
+  assertPrivatePermissions(directoryInfo, 'dashboard auth config directory permissions must be private');
   const temporaryPath = `${path}.${process.pid}.${randomBytes(8).toString('hex')}.tmp`;
   try {
     await writeFile(temporaryPath, `${JSON.stringify(config, null, 2)}\n`, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
-    await rename(temporaryPath, path);
-  } catch (error) {
+    await link(temporaryPath, path);
+  } finally {
     await rm(temporaryPath, { force: true }).catch(() => {});
-    throw error;
   }
 }

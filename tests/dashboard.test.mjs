@@ -1,4 +1,8 @@
 import assert from 'node:assert/strict';
+import { get as httpGet } from 'node:http';
+import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { discoverLanHost, startDashboard } from '../src/dashboard.mjs';
 import { createDashboardConfig, createDashboardCredential, credentialForDashboardToken, readDashboardConfig, writeDashboardConfig } from '../src/dashboard-auth.mjs';
@@ -25,6 +29,30 @@ test('M4 dashboard serves login shell before auth and protects API routes', asyn
     const health = await fetch(`${dashboard.url}/v1/health`, { headers: { authorization: 'Bearer test-token' } });
     assert.equal(health.status, 200);
     assert.equal((await health.json()).status, 'ok');
+  } finally {
+    await dashboard.stop();
+  }
+});
+
+test('dashboard rejects mismatched Host headers for shell and API requests', async () => {
+  const dashboard = await startDashboard({ host: '127.0.0.1', port: 0, credentials: testCredentials });
+  try {
+    const expectedHost = `${dashboard.host}:${dashboard.port}`;
+    const requestStatus = (path, headers) => new Promise((resolve, reject) => {
+      const request = httpGet(`${dashboard.url}${path}`, { headers }, response => {
+        response.resume();
+        response.once('end', () => resolve(response.statusCode));
+      });
+      request.once('error', reject);
+    });
+    assert.equal(await requestStatus('/', { host: 'attacker.example', 'x-forwarded-host': expectedHost }), 421);
+
+    const wrongPort = dashboard.port === 65535 ? dashboard.port - 1 : dashboard.port + 1;
+    assert.equal(await requestStatus('/v1/health', {
+      authorization: 'Bearer test-token',
+      host: `${dashboard.host}:${wrongPort}`,
+      'x-forwarded-host': expectedHost,
+    }), 421);
   } finally {
     await dashboard.stop();
   }
@@ -160,17 +188,20 @@ test('M4 dashboard serves drilldowns and administrator settings', async () => {
     const updated = await fetch(`${dashboard.url}/v1/settings`, { method: 'PATCH', headers: { ...headers, 'x-spectre-role': 'viewer', 'content-type': 'application/json' }, body: JSON.stringify({ retention_days: 7 }) });
     assert.equal(updated.status, 200);
     assert.equal((await updated.json()).retention_days, 7);
+    const crossOrigin = await fetch(`${dashboard.url}/v1/settings`, { method: 'PATCH', headers: { ...headers, origin: 'http://attacker.example', 'content-type': 'application/json' }, body: JSON.stringify({ retention_days: 11 }) });
+    assert.equal(crossOrigin.status, 403);
+    const sameOrigin = await fetch(`${dashboard.url}/v1/settings`, { method: 'PATCH', headers: { ...headers, origin: dashboard.url, 'content-type': 'application/json' }, body: JSON.stringify({ retention_days: 14 }) });
+    assert.equal(sameOrigin.status, 200);
+    assert.equal((await sameOrigin.json()).retention_days, 14);
   } finally {
     await dashboard.stop();
   }
 });
 
 test('dashboard auth config round-trips hashed credentials without plaintext tokens', async () => {
-  const { mkdtemp, readFile, rm, stat } = await import('node:fs/promises');
-  const { tmpdir } = await import('node:os');
-  const { join } = await import('node:path');
   const root = await mkdtemp(join(tmpdir(), 'spectre-dashboard-auth-'));
-  const path = join(root, 'dashboard-auth.json');
+  const directory = join(root, 'private');
+  const path = join(directory, 'dashboard-auth.json');
   const { config, token } = createDashboardConfig({ host: '127.0.0.1', port: 0 });
   try {
     await writeDashboardConfig(path, config);
@@ -178,7 +209,44 @@ test('dashboard auth config round-trips hashed credentials without plaintext tok
     assert.deepEqual(await readDashboardConfig(path), config);
     assert.equal(JSON.stringify(saved).includes(token), false);
     assert.deepEqual(credentialForDashboardToken(saved.credentials, token), { credential_id: 'administrator', role: 'administrator' });
-    if (process.platform !== 'win32') assert.equal((await stat(path)).mode & 0o777, 0o600);
+    if (process.platform !== 'win32') {
+      assert.equal((await stat(path)).mode & 0o777, 0o600);
+      assert.equal((await stat(directory)).mode & 0o077, 0);
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('dashboard auth config rejects malformed, linked, and readable config files', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'spectre-dashboard-auth-secure-'));
+  const config = createDashboardConfig().config;
+  try {
+    const malformedPath = join(root, 'malformed.json');
+    await writeFile(malformedPath, '{invalid', { mode: 0o600 });
+    await assert.rejects(readDashboardConfig(malformedPath));
+    await assert.rejects(writeDashboardConfig(malformedPath, config));
+    assert.equal(await readFile(malformedPath, 'utf8'), '{invalid');
+
+    if (process.platform !== 'win32') {
+      const readablePath = join(root, 'readable.json');
+      await writeFile(readablePath, JSON.stringify(config), { mode: 0o644 });
+      if ((await stat(readablePath)).mode & 0o077) {
+        await assert.rejects(readDashboardConfig(readablePath), /permissions/i);
+      }
+
+      const publicDirectory = join(root, 'public');
+      await mkdir(publicDirectory, { mode: 0o755 });
+      if ((await stat(publicDirectory)).mode & 0o077) {
+        await assert.rejects(writeDashboardConfig(join(publicDirectory, 'dashboard-auth.json'), config), /permissions/i);
+      }
+
+      const targetPath = join(root, 'target.json');
+      const linkedPath = join(root, 'linked.json');
+      await writeDashboardConfig(targetPath, config);
+      await symlink(targetPath, linkedPath);
+      await assert.rejects(readDashboardConfig(linkedPath), /config file/i);
+    }
   } finally {
     await rm(root, { recursive: true, force: true });
   }

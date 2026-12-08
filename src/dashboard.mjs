@@ -54,13 +54,19 @@ export async function startDashboard({ host = '127.0.0.1', port = DEFAULT_PORT, 
     return event;
   };
   const server = http.createServer((req, res) => {
-    const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
+    const requestUrl = new URL(`http://${host}:${server.address()?.port ?? port}`);
+    if (req.headers.host?.toLowerCase() !== requestUrl.host.toLowerCase()) {
+      return json(res, 421, { schema_version: '1.0', error: { code: 'MISDIRECTED_REQUEST', message: 'Host does not match dashboard address' }, truncated: false });
+    }
+    if (req.method === 'PATCH' && req.headers.origin !== undefined && req.headers.origin !== requestUrl.origin) {
+      return json(res, 403, { schema_version: '1.0', error: { code: 'ORIGIN_FORBIDDEN', message: 'origin does not match dashboard origin' }, truncated: false });
+    }
+    const pathname = new URL(req.url ?? '/', requestUrl).pathname;
     const principal = pathname === '/' ? null : principalFor(req, credentials);
     if (pathname !== '/' && !principal) {
       res.writeHead(401, { 'cache-control': 'no-store', 'content-type': 'application/json; charset=utf-8', 'www-authenticate': 'Bearer' });
       return res.end(JSON.stringify({ schema_version: '1.0', error: { code: 'AUTH_REQUIRED', message: 'authentication required' }, truncated: false }));
     }
-    if (req.method !== 'GET' && !(pathname === '/v1/settings' && req.method === 'PATCH')) return json(res, 405, { schema_version: '1.0', error: { code: 'METHOD_NOT_ALLOWED', message: 'method is not supported' }, truncated: false });
     if (pathname === '/') {
       const dashboardHtml = DASHBOARD_HTML.replaceAll('__SPECTRE_NONCE__', uiNonce);
       res.writeHead(200, { 'cache-control': 'no-store', 'content-type': 'text/html; charset=utf-8', 'content-security-policy': `default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${uiNonce}'; connect-src 'self'`, 'content-length': Buffer.byteLength(dashboardHtml) });
