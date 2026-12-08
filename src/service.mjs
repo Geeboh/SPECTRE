@@ -659,8 +659,6 @@ export async function startService({ host = '127.0.0.1', port, capabilities, ses
     pruneRecords(retentionDays);
     service.pumpJobs();
   };
-  const retentionTimer = setInterval(() => pruneRecords(retentionDays), 86400000);
-  retentionTimer.unref();
   browserSessionManager.on?.('failed', browserSessionId => {
     const sessionId = [...service.browserSessions].find(([, id]) => id === browserSessionId)?.[0];
     if (!sessionId) return;
@@ -696,6 +694,8 @@ export async function startService({ host = '127.0.0.1', port, capabilities, ses
   const address = server.address();
   const boundPort = typeof address === 'object' && address ? address.port : port;
   const urlHost = host === '::1' ? `[${host}]` : host;
+  const retentionTimer = setInterval(() => pruneRecords(retentionDays), 86400000);
+  retentionTimer.unref();
   let stopPromise;
   const stop = () => {
     if (!stopPromise) {
