@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { BrowserSessionManager } from '../src/browser-session.mjs';
+import { JobManager } from '../src/job-manager.mjs';
 import { SessionManager } from '../src/session-manager.mjs';
 import { startService } from '../src/service.mjs';
 
@@ -37,6 +41,39 @@ async function browserFixture() {
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const url = `http://127.0.0.1:${server.address().port}/`;
   return { server, url, origin: new URL(url).origin, get clickCount() { return clickCount; } };
+}
+function jobFixture(mode, name = 'project') {
+  const root = mkdtempSync(join(tmpdir(), 'spectre-job-'));
+  const project = join(root, name);
+  mkdirSync(project);
+  writeFileSync(join(project, '.spectre-mode'), mode);
+  const runner = join(root, 'fake-runner.mjs');
+  const contract = {
+    schema_version: '1.0',
+    run_id: 'fake-run',
+    operation: 'test',
+    operation_status: 'completed',
+    validation: { status: 'passed', complete_report: true, executed: 1, passed: 1, failed: 0, skipped: 0, flaky: 0, selected_scope: 'quick', engine: 'chromium' },
+    findings: [],
+    evidence_refs: [],
+    next_cursor: null,
+    truncated: false,
+    backend: 'fake-runner',
+    engine_version: 'fake',
+  };
+  writeFileSync(runner, `import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';\nconst mode = readFileSync('.spectre-mode', 'utf8').trim();\nif (mode === 'sleep') setInterval(() => {}, 1000);\nelse if (mode === 'invalid') { mkdirSync('.playwright-fast', { recursive: true }); writeFileSync('.playwright-fast/last-run.json', '{'); }\nelse if (mode === 'pass') { mkdirSync('.playwright-fast', { recursive: true }); writeFileSync('.playwright-fast/last-run.json', ${JSON.stringify(JSON.stringify({ contract, status: 'passed' }))}); }\nelse if (mode === 'nonzero') process.exit(3);\n`);
+  return { root, project, runner };
+}
+
+async function waitForJob(url, jobId, predicate, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const response = await fetch(`${url}/v1/runs/${jobId}`);
+    const job = await response.json();
+    if (predicate(job)) return job;
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  throw new Error(`job ${jobId} did not reach expected state`);
 }
 
 test('M1 service returns bounded health and capability JSON', async () => {
@@ -751,4 +788,143 @@ test('service rejects requests while shutdown is waiting for browser cleanup', a
     releaseCloseAll();
     await stopping;
   }
+});
+
+test('service executes explicit runs only after a fresh validated pass report', async () => {
+  const fixture = jobFixture('pass');
+  const persisted = new Map();
+  const store = {
+    list: () => [],
+    put(kind, id, value) { persisted.set(`${kind}:${id}`, structuredClone(value)); },
+    close() {},
+  };
+  const service = await startService({ port: 0, store, executorOptions: { runnerPath: fixture.runner } });
+  try {
+    const response = await fetch(`${service.url}/v1/runs`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ project_id: 'explicit-pass', project_path: fixture.project, type: 'test', profile: 'quick', engine: 'chromium' }),
+    });
+    const accepted = await response.json();
+    assert.equal(response.status, 202);
+    const completed = await waitForJob(service.url, accepted.run_id, job => job.state === 'completed');
+    assert.equal(completed.result.status, 'passed');
+    assert.equal(completed.result.report.validation.complete_report, true);
+    assert.equal(completed.result.report.validation.passed, 1);
+    assert.equal(persisted.get(`job:${completed.job_id}`).state, 'completed');
+  } finally {
+    await service.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('service never passes malformed or missing run reports', async () => {
+  const invalid = jobFixture('invalid');
+  const missing = jobFixture('missing');
+  const service = await startService({ port: 0, executorOptions: { runnerPath: invalid.runner } });
+  try {
+    for (const [project, expectedCode] of [[invalid.project, 'RUN_RESULT_INVALID'], [missing.project, 'RUN_RESULT_MISSING']]) {
+      const response = await fetch(`${service.url}/v1/runs`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ project_id: project, project_path: project, type: 'playwright_test', profile: 'quick', engine: 'chromium' }),
+      });
+      const accepted = await response.json();
+      const terminal = await waitForJob(service.url, accepted.run_id, job => ['completed', 'failed', 'inconclusive', 'canceled'].includes(job.state));
+      assert.notEqual(terminal.state, 'completed');
+      assert.equal(terminal.result.error.code, expectedCode);
+    }
+  } finally {
+    await service.stop();
+    rmSync(invalid.root, { recursive: true, force: true });
+    rmSync(missing.root, { recursive: true, force: true });
+  }
+});
+
+test('service cancels running children, rejects stale revisions, and advances the queue', async () => {
+  const first = jobFixture('sleep');
+  const second = jobFixture('pass');
+  const unsafeName = join(first.root, 'project;touch injected-marker');
+  renameSync(first.project, unsafeName);
+  const marker = join(unsafeName, 'injected-marker');
+  const service = await startService({ port: 0, jobManager: new JobManager({ maxQueued: 4, maxRunning: 1 }), executorOptions: { runnerPath: first.runner } });
+  try {
+    const firstResponse = await fetch(`${service.url}/v1/runs`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ project_id: 'cancel-first', project_path: unsafeName, type: 'test', profile: 'quick', engine: 'chromium' }),
+    });
+    const firstAccepted = await firstResponse.json();
+    const running = await waitForJob(service.url, firstAccepted.run_id, job => job.state === 'running');
+    const secondResponse = await fetch(`${service.url}/v1/runs`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ project_id: 'queue-second', project_path: second.project, type: 'test', profile: 'quick', engine: 'chromium' }),
+    });
+    const secondAccepted = await secondResponse.json();
+    const queued = await (await fetch(`${service.url}/v1/runs/${secondAccepted.run_id}`)).json();
+    assert.equal(queued.state, 'queued');
+    const stale = await fetch(`${service.url}/v1/runs/${firstAccepted.run_id}/cancel`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ revision: running.revision - 1 }),
+    });
+    assert.equal(stale.status, 400);
+    assert.equal((await stale.json()).error.code, 'STALE_JOB_REVISION');
+    const cancel = await fetch(`${service.url}/v1/runs/${firstAccepted.run_id}/cancel`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ revision: running.revision, reason: 'user' }),
+    });
+    const canceled = await cancel.json();
+    assert.equal(canceled.state, 'canceled');
+    const completed = await waitForJob(service.url, secondAccepted.run_id, job => job.state === 'completed');
+    assert.equal(completed.result.status, 'passed');
+    assert.equal(existsSync(marker), false);
+  } finally {
+    await service.stop();
+    rmSync(first.root, { recursive: true, force: true });
+    rmSync(second.root, { recursive: true, force: true });
+  }
+});
+
+test('service stop terminates active run and persists cancellation', async () => {
+  const fixture = jobFixture('sleep');
+  const jobs = new JobManager();
+  const persisted = new Map();
+  const store = {
+    list: () => [],
+    put(kind, id, value) { persisted.set(`${kind}:${id}`, structuredClone(value)); },
+    close() {},
+  };
+  const service = await startService({ port: 0, jobManager: jobs, store, executorOptions: { runnerPath: fixture.runner } });
+  let jobId;
+  try {
+    const response = await fetch(`${service.url}/v1/runs`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ project_id: 'stop-cleanup', project_path: fixture.project, type: 'test', profile: 'quick', engine: 'chromium' }),
+    });
+    jobId = (await response.json()).run_id;
+    await waitForJob(service.url, jobId, job => job.state === 'running');
+  } finally {
+    await service.stop();
+    assert.equal(jobs.get(jobId).state, 'canceled');
+    assert.equal(persisted.get(`job:${jobId}`).cancel_reason, 'service_stop');
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('service validates run profile and engine before queueing', async () => {
+  await withService(async ({ url }) => {
+    for (const body of [{ profile: 'bad' }, { engine: 'bad' }]) {
+      const response = await fetch(`${url}/v1/runs`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ project_id: 'invalid-run', ...body }),
+      });
+      assert.equal(response.status, 400);
+      assert.equal((await response.json()).error.code, 'INVALID_INPUT');
+    }
+  });
 });

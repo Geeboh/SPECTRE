@@ -46,7 +46,7 @@ export class JobManager {
     return copy(job);
   }
   restore(job) {
-    if (!job || typeof job !== 'object' || typeof job.job_id !== 'string' || typeof job.project_id !== 'string' || !['queued', 'running', 'completed', 'failed', 'canceled', 'incomplete'].includes(job.state) || !Number.isInteger(job.revision) || job.revision < 0) throw jobError('INVALID_JOB', 'stored job is invalid');
+    if (!job || typeof job !== 'object' || typeof job.job_id !== 'string' || typeof job.project_id !== 'string' || !['queued', 'running', 'completed', 'failed', 'inconclusive', 'canceled', 'incomplete'].includes(job.state) || !Number.isInteger(job.revision) || job.revision < 0) throw jobError('INVALID_JOB', 'stored job is invalid');
     if (this.#jobs.has(job.job_id)) return this.get(job.job_id);
     const restored = job.state === 'running' ? { ...job, state: 'incomplete', revision: job.revision + 1 } : job;
     this.#jobs.set(job.job_id, copy(restored));
@@ -63,10 +63,10 @@ export class JobManager {
     return [...this.#jobs.values()].map(copy);
   }
 
-  startNext() {
+  startNext(eligible = () => true) {
     const running = [...this.#jobs.values()].filter(job => job.state === 'running').length;
     if (running >= this.#maxRunning) return null;
-    const next = [...this.#jobs.values()].find(job => job.state === 'queued');
+    const next = [...this.#jobs.values()].find(job => job.state === 'queued' && eligible(copy(job)));
     if (!next) return null;
     const started = { ...next, state: 'running', revision: next.revision + 1 };
     this.#jobs.set(next.job_id, started);
@@ -74,9 +74,14 @@ export class JobManager {
   }
 
   complete(jobId, expectedRevision, result) {
+    return this.finish(jobId, expectedRevision, 'completed', result);
+  }
+
+  finish(jobId, expectedRevision, state, result) {
+    if (!['completed', 'failed', 'inconclusive'].includes(state)) throw jobError('INVALID_JOB_TRANSITION', `${state} is not terminal`);
     const job = this.#current(jobId, expectedRevision);
     if (job.state !== 'running') throw jobError('INVALID_JOB_TRANSITION', `${job.state} cannot complete`);
-    const completed = { ...job, state: 'completed', revision: job.revision + 1, result };
+    const completed = { ...job, state, revision: job.revision + 1, result };
     this.#jobs.set(jobId, completed);
     return copy(completed);
   }

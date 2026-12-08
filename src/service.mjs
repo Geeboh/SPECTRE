@@ -1,6 +1,9 @@
 import { randomUUID, timingSafeEqual } from 'node:crypto';
+import { statSync } from 'node:fs';
 import http from 'node:http';
+import { isAbsolute } from 'node:path';
 import { createCapabilityReport, createCommandResult } from './contracts.mjs';
+import { JobExecutor } from './job-executor.mjs';
 import { JobManager } from './job-manager.mjs';
 import { BrowserSessionManager } from './browser-session.mjs';
 import { SessionManager } from './session-manager.mjs';
@@ -8,7 +11,31 @@ import { SessionManager } from './session-manager.mjs';
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', '::1']);
 const MAX_URL_LENGTH = 2048;
 const MAX_RESPONSE_BYTES = 64 * 1024;
-export const SERVICE_VERSION = '0.1.0';
+export const SERVICE_VERSION = '3.0.0-preview.1';
+const VALID_RUN_PROFILES = new Set(['quick', 'smoke', 'affected', 'failed', 'matrix', 'full']);
+const VALID_RUN_ENGINES = new Set(['chromium', 'firefox', 'webkit', 'all']);
+
+function runRequest(body) {
+  const profile = body.profile === undefined ? 'quick' : body.profile;
+  const engine = body.engine === undefined ? 'chromium' : body.engine;
+  if (!VALID_RUN_PROFILES.has(profile)) throw serviceError('INVALID_INPUT', 'profile is unsupported');
+  if (!VALID_RUN_ENGINES.has(engine)) throw serviceError('INVALID_INPUT', 'engine is unsupported');
+  let projectPath;
+  if (body.project_path !== undefined) {
+    if (typeof body.project_path !== 'string' || !isAbsolute(body.project_path)) throw serviceError('INVALID_INPUT', 'project_path must be an absolute directory');
+    try {
+      if (!statSync(body.project_path).isDirectory()) throw new Error('not a directory');
+    } catch {
+      throw serviceError('INVALID_INPUT', 'project_path must be an absolute existing directory');
+    }
+    projectPath = body.project_path;
+  }
+  return { profile, engine, projectPath };
+}
+
+function executableJob(job) {
+  return ['playwright_test', 'test'].includes(job.type) && typeof job.payload?.project_path === 'string';
+}
 
 function writeJsonBody(res, status, body) {
   res.writeHead(status, {
@@ -418,6 +445,7 @@ async function handleRequest(req, res, service) {
   if (service.stopping) return json(res, 503, errorBody('SERVICE_STOPPING', 'service is stopping'));
   if ((req.url ?? '').length > MAX_URL_LENGTH) return json(res, 414, errorBody('URI_TOO_LONG', 'request URL exceeds the service limit'));
   const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
+  const runMatch = pathname.match(/^\/v1\/runs\/([^/]+)(?:\/cancel)?$/);
   if (pathname === '/v1/health') {
     if (req.method !== 'GET') return json(res, 405, errorBody('METHOD_NOT_ALLOWED', 'only GET is supported'));
     return json(res, 200, { schema_version: '1.0', status: 'ok', service: 'spectre', version: SERVICE_VERSION });
@@ -426,28 +454,42 @@ async function handleRequest(req, res, service) {
     if (req.method !== 'GET') return json(res, 405, errorBody('METHOD_NOT_ALLOWED', 'only GET is supported'));
     return json(res, 200, capabilityReport);
   }
-  const runMatch = pathname.match(/^\/v1\/runs\/([^/]+)(?:\/cancel)?$/);
   if (pathname === '/v1/runs' && req.method === 'POST') {
     const body = await readJson(req);
-    const job = jobManager.submit({ projectId: body.project_id, type: body.type ?? 'playwright_test', payload: { profile: body.profile ?? 'quick', engine: body.engine ?? 'chromium' } });
+    const request = runRequest(body);
+    const job = jobManager.submit({
+      projectId: body.project_id,
+      type: body.type ?? 'playwright_test',
+      payload: {
+        profile: request.profile,
+        engine: request.engine,
+        ...(request.projectPath ? { project_path: request.projectPath } : {}),
+      },
+    });
     store?.put('job', job.job_id, job);
+    service.pumpJobs();
+    const current = jobManager.get(job.job_id);
     const result = createCommandResult({
-      runId: job.job_id,
+      runId: current.job_id,
       operation: 'test',
-      operationStatus: 'queued',
-      validation: { status: 'inconclusive', complete_report: false, executed: 0, passed: 0, failed: 0, skipped: 0, flaky: 0, selected_scope: body.profile ?? 'quick', engine: body.engine ?? 'chromium' },
+      operationStatus: current.state === 'queued' ? 'queued' : current.state === 'running' ? 'running' : current.state === 'canceled' ? 'canceled' : current.state === 'completed' ? 'completed' : current.state,
+      validation: { status: 'inconclusive', complete_report: false, executed: 0, passed: 0, failed: 0, skipped: 0, flaky: 0, selected_scope: request.profile, engine: request.engine },
       backend: 'spectre-service',
       engineVersion: SERVICE_VERSION,
     });
-    return json(res, 202, { ...result, job_id: job.job_id });
+    return json(res, 202, { ...result, job_id: current.job_id });
   }
   if (runMatch) {
     const jobId = decodeURIComponent(runMatch[1]);
     if (req.method === 'GET' && !pathname.endsWith('/cancel')) return json(res, 200, jobManager.get(jobId));
     if (req.method === 'POST' && pathname.endsWith('/cancel')) {
       const body = await readJson(req);
+      const current = jobManager.get(jobId);
+      if (current.revision !== body.revision) jobManager.cancel(jobId, body.revision, body.reason ?? 'user');
+      if (current.state === 'running') await service.jobExecutor.cancel(jobId);
       const canceled = jobManager.cancel(jobId, body.revision, body.reason ?? 'user');
       store?.put('job', canceled.job_id, canceled);
+      service.pumpJobs();
       return json(res, 200, canceled);
     }
     return json(res, 405, errorBody('METHOD_NOT_ALLOWED', 'run supports GET and POST cancel'));
@@ -491,7 +533,7 @@ async function handleRequest(req, res, service) {
   return json(res, 404, errorBody('NOT_FOUND', 'route not found'));
 }
 
-export async function startService({ host = '127.0.0.1', port, capabilities, sessionManager = new SessionManager(), jobManager = new JobManager(), browserSessionManager = new BrowserSessionManager(), store, operatorToken, authorizeBrowserAction } = {}) {
+export async function startService({ host = '127.0.0.1', port, capabilities, sessionManager = new SessionManager(), jobManager = new JobManager(), browserSessionManager = new BrowserSessionManager(), store, operatorToken, authorizeBrowserAction, jobExecutor, executorOptions = {} } = {}) {
   if (!LOOPBACK_HOSTS.has(host)) throw new Error('service host must be loopback');
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('service port must be an integer from 0 to 65535');
   if (operatorToken !== undefined && (typeof operatorToken !== 'string' || operatorToken.trim() === '' || /\s/.test(operatorToken))) throw new Error('operatorToken must be a non-empty token without whitespace');
@@ -520,10 +562,12 @@ export async function startService({ host = '127.0.0.1', port, capabilities, ses
       jobs: { support: 'supported' },
     },
   });
+  const executor = jobExecutor ?? new JobExecutor(executorOptions);
   const service = {
     sessionManager,
     jobManager,
     browserSessionManager,
+    jobExecutor: executor,
     browserSessions: new Map(),
     activeBrowserOpens: new Set(),
     pendingBrowserOpens: new Set(),
@@ -534,6 +578,42 @@ export async function startService({ host = '127.0.0.1', port, capabilities, ses
     authorizeBrowserAction,
     browserActions: new Map(),
     pendingBrowserActions: new Set(),
+    pumpJobs: () => {},
+  };
+  const finishJob = ({ job, state, result }) => {
+    try {
+      const current = jobManager.get(job.job_id);
+      if (current.state !== 'running' || current.revision !== job.revision) return;
+      const finished = jobManager.finish(job.job_id, job.revision, state, result);
+      store?.put('job', finished.job_id, finished);
+    } finally {
+      service.pumpJobs();
+    }
+  };
+  service.pumpJobs = () => {
+    if (service.stopping) return;
+    while (true) {
+      const started = jobManager.startNext(executableJob);
+      if (!started) return;
+      store?.put('job', started.job_id, started);
+      try {
+        executor.start(started, finishJob);
+      } catch (error) {
+        finishJob({
+          job: started,
+          state: 'failed',
+          result: {
+            status: 'failed',
+            exit_code: null,
+            signal: null,
+            report: null,
+            stdout_tail: '',
+            stderr_tail: '',
+            error: { code: error.code ?? 'RUNNER_SPAWN_FAILED', message: String(error.message).slice(0, 256) },
+          },
+        });
+      }
+    }
   };
   browserSessionManager.on?.('failed', browserSessionId => {
     const sessionId = [...service.browserSessions].find(([, id]) => id === browserSessionId)?.[0];
@@ -566,6 +646,7 @@ export async function startService({ host = '127.0.0.1', port, capabilities, ses
     server.once('error', onError);
     server.listen(port, host, onListening);
   });
+  service.pumpJobs();
   const address = server.address();
   const boundPort = typeof address === 'object' && address ? address.port : port;
   const urlHost = host === '::1' ? `[${host}]` : host;
@@ -574,6 +655,15 @@ export async function startService({ host = '127.0.0.1', port, capabilities, ses
     if (!stopPromise) {
       service.stopping = true;
       stopPromise = (async () => {
+        const activeJobIds = await executor.stop();
+        for (const jobId of activeJobIds) {
+          try {
+            const current = jobManager.get(jobId);
+            if (current.state !== 'running') continue;
+            const canceled = jobManager.cancel(jobId, current.revision, 'service_stop');
+            store?.put('job', canceled.job_id, canceled);
+          } catch {}
+        }
         for (const controller of service.activeBrowserOpens) controller.abort();
         service.browserActions.clear();
         await Promise.allSettled([...service.pendingBrowserActions, ...service.pendingBrowserOpens]);

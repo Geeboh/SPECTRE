@@ -35,3 +35,15 @@ test('M1 job manager cancellation is idempotent and rejects stale writers', () =
   assert.deepEqual(repeated, canceled);
   assert.throws(() => manager.complete(job.job_id, 0, {}), error => error.code === 'STALE_JOB_REVISION');
 });
+
+test('job manager finishes inconclusive jobs and skips ineligible queued work', () => {
+  const manager = new JobManager({ maxQueued: 3, maxRunning: 1 });
+  const metadata = manager.submit({ projectId: 'metadata', type: 'test' });
+  const executable = manager.submit({ projectId: 'executable', type: 'test', payload: { project_path: '/tmp/project' } });
+  const started = manager.startNext(job => typeof job.payload?.project_path === 'string');
+  assert.equal(started.job_id, executable.job_id);
+  assert.equal(manager.get(metadata.job_id).state, 'queued');
+  const finished = manager.finish(executable.job_id, started.revision, 'inconclusive', { status: 'inconclusive' });
+  assert.equal(finished.state, 'inconclusive');
+  assert.equal(finished.revision, 2);
+});
