@@ -107,7 +107,7 @@ node bin/spectre.mjs dashboard
 node bin/spectre.mjs dashboard --lan --host 192.168.1.20 --port 4173
 ```
 
-Both help commands list `--lan`, `--host`, `--port`, `--config`, and `--data`. The dashboard binds to `127.0.0.1` by default. Use `--lan` to bind a private IPv4 address; a non-loopback `--host` without `--lan` is rejected. The dashboard and loopback-only service share a private SQLite state database. The first start prints one administrator token after the server listens. Save it securely; the config stores token hashes and server-bound roles. Client-supplied role headers do not set permissions. The dashboard does not open a browser debug port.
+Both help commands list `--lan`, `--rotate-token`, `--host`, `--port`, `--config`, and `--data`. The dashboard binds to `127.0.0.1` by default. Use `--lan` to bind a private IPv4 address; a non-loopback `--host` without `--lan` is rejected. Use `--rotate-token` to replace the administrator token in an existing config; the new token prints after the server listens. The dashboard and loopback-only service share a private SQLite state database. The first start prints one administrator token after the server listens. Save it securely; the config stores token hashes and server-bound roles. Client-supplied role headers do not set permissions. The dashboard does not open a browser debug port.
 
 The loopback API supports metadata sessions and explicit Chromium sessions opened with `POST /v1/sessions` and `{"browser_engine":"chromium","browser_open":{"url":"http://127.0.0.1:3000"}}`. Read-only control discovery reports bounded controls from the main document only. Dashboard controls do not perform browser actions, and click/action API routes do not exist.
 

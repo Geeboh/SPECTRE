@@ -1,6 +1,6 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { constants } from 'node:fs';
-import { link, lstat, mkdir, open, rm, writeFile } from 'node:fs/promises';
+import { link, lstat, mkdir, open, rename, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
 
@@ -72,6 +72,20 @@ export function createDashboardConfig({ host = '127.0.0.1', port = DEFAULT_PORT 
   return { config, token };
 }
 
+export function rotateDashboardConfig(config) {
+  const token = randomBytes(32).toString('hex');
+  return {
+    config: validateDashboardConfig({
+      ...config,
+      credentials: [
+        ...config.credentials.filter(credential => credential.role !== 'administrator'),
+        createDashboardCredential({ id: 'administrator', role: 'administrator', token }),
+      ],
+    }),
+    token,
+  };
+}
+
 export function credentialForDashboardToken(credentials, token) {
   if (typeof token !== 'string') return null;
   const digest = Buffer.from(hashDashboardToken(token).slice('sha256:'.length), 'hex');
@@ -109,7 +123,7 @@ export async function readDashboardConfig(path) {
   }
 }
 
-export async function writeDashboardConfig(path, config) {
+export async function writeDashboardConfig(path, config, { replace = false } = {}) {
   validateDashboardConfig(config);
   const directory = dirname(path);
   await mkdir(directory, { recursive: true, mode: 0o700 });
@@ -119,7 +133,8 @@ export async function writeDashboardConfig(path, config) {
   const temporaryPath = `${path}.${process.pid}.${randomBytes(8).toString('hex')}.tmp`;
   try {
     await writeFile(temporaryPath, `${JSON.stringify(config, null, 2)}\n`, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
-    await link(temporaryPath, path);
+    if (replace) await rename(temporaryPath, path);
+    else await link(temporaryPath, path);
   } finally {
     await rm(temporaryPath, { force: true }).catch(() => {});
   }

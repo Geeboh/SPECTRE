@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { spawn, spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -52,11 +52,12 @@ async function stop(handle) {
 test('dashboard help works through direct and spectre launchers', () => {
   const direct = spawnSync(process.execPath, [launcher, '--help'], { encoding: 'utf8' });
   assert.equal(direct.status, 0, direct.stderr);
-  assert.match(direct.stdout, /--lan/);
+  assert.match(direct.stdout, /--rotate-token/);
   assert.match(direct.stdout, /--data PATH/);
   const routed = spawnSync(process.execPath, [dispatcher, 'dashboard', '--help'], { encoding: 'utf8' });
   assert.equal(routed.status, 0, routed.stderr);
   assert.match(routed.stdout, /--config/);
+  assert.match(routed.stdout, /--rotate-token/);
   assert.match(routed.stdout, /--data PATH/);
 });
 
@@ -65,6 +66,22 @@ test('dashboard launcher rejects malformed data paths', () => {
     const result = spawnSync(process.execPath, [launcher, ...args], { encoding: 'utf8' });
     assert.equal(result.status, 1);
     assert.match(result.stderr, /--data needs a value/);
+  }
+});
+
+test('dashboard token rotation fails closed when config is missing', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'spectre-dashboard-rotate-missing-'));
+  const configPath = join(root, 'missing.json');
+  const dataPath = join(root, 'state.db');
+  try {
+    const result = spawnSync(process.execPath, [launcher, '--rotate-token', '--config', configPath, '--data', dataPath], { encoding: 'utf8' });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /requires an existing dashboard auth config/);
+    assert.equal(result.stdout, '');
+    await assert.rejects(stat(configPath), { code: 'ENOENT' });
+    await assert.rejects(stat(dataPath), { code: 'ENOENT' });
+  } finally {
+    await rm(root, { recursive: true, force: true });
   }
 });
 
@@ -157,6 +174,37 @@ test('dashboard launcher writes hashed bootstrap credentials and only prints tok
     assert.equal(Object.hasOwn(secondRecord, 'token'), false);
     const reused = await fetch(`${secondRecord.url}/v1/me`, { headers: { authorization: `Bearer ${firstRecord.token}` } });
     assert.equal(reused.status, 200);
+    await stop(second);
+
+    const viewerToken = 'viewer-token-123456';
+    const withViewer = JSON.parse(await readFile(configPath, 'utf8'));
+    withViewer.credentials.push({
+      id: 'viewer',
+      role: 'viewer',
+      token_hash: `sha256:${createHash('sha256').update(viewerToken).digest('hex')}`,
+      enabled: true,
+      created_at: new Date().toISOString(),
+    });
+    await writeFile(configPath, `${JSON.stringify(withViewer)}\n`, { mode: 0o600 });
+    const rotation = launch(['--rotate-token', '--config', configPath, '--data', dataPath]);
+    handles.push(rotation);
+    const rotated = await rotation.ready;
+    assert.equal(rotated.rotated, true);
+    assert.equal(typeof rotated.token, 'string');
+    assert.equal(rotation.stdout().includes(firstRecord.token), false);
+    assert.equal(rotation.stdout().match(new RegExp(rotated.token, 'g'))?.length, 1);
+    const oldAdmin = await fetch(`${rotated.url}/v1/me`, { headers: { authorization: `Bearer ${firstRecord.token}` } });
+    assert.equal(oldAdmin.status, 401);
+    const newAdmin = await fetch(`${rotated.url}/v1/me`, { headers: { authorization: `Bearer ${rotated.token}` } });
+    assert.equal(newAdmin.status, 200);
+    assert.equal((await newAdmin.json()).role, 'administrator');
+    const viewer = await fetch(`${rotated.url}/v1/me`, { headers: { authorization: `Bearer ${viewerToken}` } });
+    assert.equal(viewer.status, 200);
+    assert.equal((await viewer.json()).role, 'viewer');
+    const rotatedConfig = JSON.parse(await readFile(configPath, 'utf8'));
+    assert.equal(rotatedConfig.credentials.filter(credential => credential.role === 'administrator').length, 1);
+    assert.equal(rotatedConfig.credentials.some(credential => credential.id === 'viewer'), true);
+    assert.equal(JSON.stringify(rotatedConfig).includes(rotated.token), false);
   } finally {
     await Promise.all(handles.map(handle => stop(handle).catch(() => {})));
     await rm(root, { recursive: true, force: true });

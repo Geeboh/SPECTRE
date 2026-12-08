@@ -2,24 +2,29 @@
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import { startDashboard, discoverLanHost } from '../src/dashboard.mjs';
-import { createDashboardConfig, dashboardConfigPath, isAllowedDashboardHost, readDashboardConfig, writeDashboardConfig } from '../src/dashboard-auth.mjs';
+import { createDashboardConfig, dashboardConfigPath, isAllowedDashboardHost, readDashboardConfig, rotateDashboardConfig, writeDashboardConfig } from '../src/dashboard-auth.mjs';
 import { startService } from '../src/service.mjs';
 import { PersistentStore } from '../src/storage.mjs';
 
 const stateHome = process.env.XDG_STATE_HOME;
 const DEFAULT_DATA_PATH = join(stateHome && isAbsolute(stateHome) ? stateHome : join(homedir(), '.local', 'state'), 'spectre', 'state.db');
-const HELP = `Usage: spectre-dashboard.mjs [--lan] [--host IPv4] [--port PORT] [--config PATH] [--data PATH]
+const HELP = `Usage: spectre-dashboard.mjs [--lan] [--rotate-token] [--host IPv4] [--port PORT] [--config PATH] [--data PATH]
 
 Binds to 127.0.0.1 by default. Use --lan to bind a configured or detected private IPv4 address.
 The dashboard and loopback service share persistent state. --data overrides the default XDG state path.
-The first start generates an administrator token and prints it once after the server listens.`;
+The first start generates an administrator token and prints it once after the server listens.
+Use --rotate-token to replace the administrator token in an existing config; the new token prints after the server listens.`;
 
 function parseArgs(args) {
-  const options = { lan: false, host: null, port: null, config: dashboardConfigPath(), data: DEFAULT_DATA_PATH };
+  const options = { lan: false, rotateToken: false, host: null, port: null, config: dashboardConfigPath(), data: DEFAULT_DATA_PATH };
   for (let index = 0; index < args.length; index++) {
     const arg = args[index];
     if (arg === '--lan') {
       options.lan = true;
+      continue;
+    }
+    if (arg === '--rotate-token') {
+      options.rotateToken = true;
       continue;
     }
     if (arg === '--token' || arg.startsWith('--token=')) throw new Error('--token is forbidden; the token is generated on first start');
@@ -49,6 +54,7 @@ async function main() {
   let config;
   let token;
   let bootstrapped = false;
+  let rotated = false;
   try {
     config = await readDashboardConfig(options.config);
   } catch (error) {
@@ -56,8 +62,8 @@ async function main() {
     const initialHost = options.host ?? (options.lan ? discoverLanHost() : '127.0.0.1');
     ({ config, token } = createDashboardConfig({ host: initialHost, port: options.port ?? 4173 }));
     bootstrapped = true;
+    if (options.rotateToken) throw new Error('--rotate-token requires an existing dashboard auth config');
   }
-
   const host = options.host ?? (options.lan && config.bind.host === '127.0.0.1' ? discoverLanHost() : config.bind.host);
   const port = options.port ?? config.bind.port;
   if (!isAllowedDashboardHost(host)) throw new Error('dashboard host must be loopback or a private IPv4 address');
@@ -66,6 +72,12 @@ async function main() {
   let store;
   let service;
   let dashboard;
+  if (options.rotateToken) {
+    ({ config, token } = rotateDashboardConfig(config));
+    config.bind = { host, port };
+    await writeDashboardConfig(options.config, config, { replace: true });
+    rotated = true;
+  }
   try {
     process.umask(0o077);
     store = new PersistentStore(options.data);
@@ -113,7 +125,8 @@ async function main() {
     port: dashboard.port,
     service_port: Number(new URL(service.url).port),
     url: dashboard.url,
-    ...(bootstrapped ? { token } : {}),
+    ...(bootstrapped || rotated ? { token } : {}),
+    ...(rotated ? { rotated: true } : {}),
   }));
 }
 
