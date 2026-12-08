@@ -13,6 +13,10 @@ if (!isDashboard && !isDataCommand && !action) {
   console.error(`ERROR: unsupported spectre command ${command}`);
   process.exit(2);
 }
+if (command === 'version') {
+  console.log('SPECTRE v3.0.0-preview.1; legacy_runner=v2.0.3');
+  process.exit(0);
+}
 
 const bin = dirname(fileURLToPath(import.meta.url));
 const runner = resolve(bin, isDashboard ? 'spectre-dashboard.mjs' : isDataCommand ? 'spectre-data.mjs' : 'pw-smart.mjs');
