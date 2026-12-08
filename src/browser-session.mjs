@@ -1,3 +1,4 @@
+import { EventEmitter } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import { chromium, firefox, webkit } from 'playwright';
 
@@ -49,9 +50,35 @@ function throwIfAborted(signal) {
 function copy(session) {
   return { ...session, allowed_origins: [...session.allowed_origins], capabilities: [...session.capabilities] };
 }
-
-export class BrowserSessionManager {
+export class BrowserSessionManager extends EventEmitter {
   #sessions = new Map();
+
+  constructor() {
+    super();
+  }
+
+  #fail(item, code = 'BROWSER_DISCONNECTED') {
+    if (!['starting', 'ready'].includes(item.session.state)) return;
+    item.session = { ...item.session, state: 'failed', revision: item.session.revision + 1 };
+    const { context, browser } = item;
+    item.context = item.browser = item.page = null;
+    void closeResources(context, browser);
+    this.emit('failed', item.session.session_id, code);
+  }
+
+  #assertAllowed(item) {
+    if (item.session.state !== 'ready' || !item.page || item.page.isClosed()) {
+      throw browserError('SESSION_CLOSED', `session ${item.session.session_id} is not ready`);
+    }
+    let origin;
+    try {
+      origin = new URL(item.page.url()).origin;
+    } catch {}
+    if (!item.session.allowed_origins.includes(origin)) {
+      this.#fail(item, 'UNTRUSTED_ORIGIN');
+      throw browserError('UNTRUSTED_ORIGIN', `origin ${origin ?? 'unknown'} is not allowlisted`);
+    }
+  }
 
   async open({ engine = 'chromium', url, allowedOrigins = [], headless = true, signal } = {}) {
     if (!Object.hasOwn(BROWSERS, engine)) throw browserError('UNSUPPORTED_CAPABILITY', `browser engine ${engine} is unavailable`);
@@ -113,6 +140,10 @@ export class BrowserSessionManager {
       throwIfAborted(signal);
       page = await context.newPage();
       item.page = page;
+      browser.on('disconnected', () => this.#fail(item));
+      page.on('close', () => this.#fail(item));
+      throwIfAborted(signal);
+      if (item.session.state === 'failed') throw browserError('BROWSER_DISCONNECTED', 'browser session became unavailable during startup');
       const consoleMessages = [];
       let consoleTruncated = false;
       page.on('console', message => {
@@ -139,6 +170,7 @@ export class BrowserSessionManager {
       Object.defineProperty(item, 'networkTruncated', { get: () => networkTruncated });
       await page.goto(target.href, { waitUntil: 'domcontentloaded', timeout: OPEN_TIMEOUT_MS });
       throwIfAborted(signal);
+      if (item.session.state === 'failed') throw browserError('BROWSER_DISCONNECTED', 'browser session became unavailable during startup');
       const finalUrl = new URL(page.url());
       if (!allowedOrigins.includes(finalUrl.origin)) throw browserError('UNTRUSTED_ORIGIN', `origin ${finalUrl.origin} is not allowlisted`);
       item.session = {
@@ -150,7 +182,8 @@ export class BrowserSessionManager {
       return copy(item.session);
     } catch (error) {
       const closed = await cleanup();
-      item.session = { ...item.session, state: closed ? 'closed' : 'failed', revision: item.session.revision + 1 };
+      item.browser = item.context = item.page = null;
+      item.session = { ...item.session, state: error.code === 'UNTRUSTED_ORIGIN' || item.session.state === 'failed' || !closed ? 'failed' : 'closed', revision: item.session.revision + 1 };
       if (error.code) throw error;
       throw browserError('BROWSER_LAUNCH_FAILED', String(error.message));
     } finally {
@@ -162,7 +195,7 @@ export class BrowserSessionManager {
     const item = this.#sessions.get(sessionId);
     if (!item) throw browserError('SESSION_NOT_FOUND', `session ${sessionId} was not found`);
     if (!Number.isInteger(limit) || limit < 1 || limit > MAX_CONTROL_COUNT) throw browserError('INVALID_INPUT', 'control limit must be an integer from 1 to 64');
-    if (item.session.state !== 'ready' || item.page.isClosed()) throw browserError('SESSION_CLOSED', `session ${sessionId} is not ready`);
+    this.#assertAllowed(item);
 
     const matches = item.page.locator(CONTROL_SELECTOR);
     const controls = [];
@@ -202,14 +235,14 @@ export class BrowserSessionManager {
       const url = item.page.url();
       const title = await item.page.title();
       if (url.length > MAX_TEXT || title.length > MAX_TEXT) truncated = true;
-      if (item.session.state !== 'ready' || item.page.isClosed()) throw browserError('SESSION_CLOSED', `session ${sessionId} is not ready`);
+      this.#assertAllowed(item);
       return {
         page: { url: url.slice(0, MAX_TEXT), origin: new URL(url).origin, title: title.slice(0, MAX_TEXT) },
         controls,
         truncated,
       };
     } catch (error) {
-      if (item.session.state !== 'ready' || item.page.isClosed()) throw browserError('SESSION_CLOSED', `session ${sessionId} is not ready`);
+      if (item.session.state !== 'ready' || !item.page || item.page.isClosed()) throw browserError('SESSION_CLOSED', `session ${sessionId} is not ready`);
       throw error;
     }
   }
@@ -217,10 +250,18 @@ export class BrowserSessionManager {
   async inspect(sessionId, source = 'summary', options = {}) {
     const item = this.#sessions.get(sessionId);
     if (!item) throw browserError('SESSION_NOT_FOUND', `session ${sessionId} was not found`);
-    if (item.session.state !== 'ready') throw browserError('SESSION_CLOSED', `session ${sessionId} is not ready`);
+    this.#assertAllowed(item);
     const base = { session_id: sessionId, state: item.session.state, url: item.page.url() };
-    if (source === 'summary') return { ...base, title: (await item.page.title()).slice(0, MAX_TEXT) };
-    if (source === 'dom') return { ...base, body_text: (await item.page.locator('body').innerText()).slice(0, MAX_TEXT) };
+    if (source === 'summary') {
+      const title = await item.page.title();
+      this.#assertAllowed(item);
+      return { ...base, title: title.slice(0, MAX_TEXT) };
+    }
+    if (source === 'dom') {
+      const body_text = await item.page.locator('body').innerText();
+      this.#assertAllowed(item);
+      return { ...base, body_text: body_text.slice(0, MAX_TEXT) };
+    }
     if (source === 'console') return { ...base, messages: item.consoleMessages.map(message => ({ ...message })), truncated: item.consoleTruncated };
     if (source === 'network') return { ...base, events: item.networkEvents.map(event => ({ ...event })), truncated: item.networkTruncated };
     if (source === 'css') {
@@ -234,6 +275,7 @@ export class BrowserSessionManager {
           return { display: style.display, position: style.position, color: style.color, background_color: style.backgroundColor, width: style.width, height: style.height };
         }),
       ]);
+      this.#assertAllowed(item);
       return { ...base, selector, computed, box };
     }
     if (source === 'storage') {
@@ -247,6 +289,7 @@ export class BrowserSessionManager {
         same_site: cookie.sameSite,
       }));
       const storage = await item.page.evaluate(() => ({ origin: location.origin, keys: Object.keys(localStorage).slice(0, 64) }));
+      this.#assertAllowed(item);
       return { ...base, cookies, origins: [{ origin: storage.origin, keys: storage.keys }], truncated: cookies.length >= 64 || storage.keys.length >= 64 };
     }
     if (source === 'performance') {
@@ -254,10 +297,12 @@ export class BrowserSessionManager {
         const entry = performance.getEntriesByType('navigation')[0];
         return entry ? { type: entry.type, duration_ms: entry.duration, dom_content_loaded_ms: entry.domContentLoadedEventEnd, load_event_ms: entry.loadEventEnd, transfer_size: entry.transferSize } : null;
       });
+      this.#assertAllowed(item);
       return { ...base, navigation };
     }
     if (source === 'a11y') {
       const snapshot = await item.page.locator('body').ariaSnapshot();
+      this.#assertAllowed(item);
       return { ...base, snapshot: snapshot.slice(0, MAX_TEXT), truncated: snapshot.length > MAX_TEXT };
     }
     throw browserError('UNSUPPORTED_INSPECTION', `inspection source ${source} is unavailable`);
@@ -272,7 +317,9 @@ export class BrowserSessionManager {
       return copy(item.session);
     }
     item.closePromise = (async () => {
+      item.session = { ...item.session, state: 'closing' };
       const closed = await closeResources(item.context, item.browser);
+      item.browser = item.context = item.page = null;
       if (!closed) {
         item.session = { ...item.session, state: 'failed', revision: item.session.revision + 1 };
         throw browserError('BROWSER_CLOSE_FAILED', 'browser session could not be closed');

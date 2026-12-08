@@ -292,11 +292,37 @@ test('version: no project or model required', () => {
   try {
     const version = call(root, ['version']);
     assert.equal(version.status, 0, version.stderr);
-    assert.match(version.stdout, /2\.0\.3/);
+    assert.match(version.stdout, /v2 runner v2\.0\.3/);
     const doctor = call(root, ['doctor']);
     assert.equal(doctor.status, 0, doctor.stderr);
     assert.equal(JSON.parse(doctor.stdout).packageJsonPresent, false);
   } finally { rmSync(root, { recursive:true, force:true }); }
+});
+
+test('plugin install provisions missing dependencies before linking', () => {
+  const root = mkdtempSync(join(tmpdir(), 'omp-pwfast-link-'));
+  const plugin = join(root, 'plugin');
+  const commands = join(root, 'bin');
+  const log = join(root, 'commands.log');
+  try {
+    mkdirSync(join(plugin, 'skills/playwright-fast'), { recursive: true });
+    mkdirSync(join(plugin, 'scripts'), { recursive: true });
+    mkdirSync(commands, { recursive: true });
+    copyFileSync(resolve(pluginRoot, 'install.sh'), join(plugin, 'install.sh'));
+    writeFileSync(join(plugin, 'scripts/diagnose-install.mjs'), '');
+    writeFileSync(join(commands, 'npm'), `#!/bin/sh\nprintf 'npm:%s\\n' "$*" >> "$COMMAND_LOG"\n`);
+    writeFileSync(join(commands, 'omp'), `#!/bin/sh\nprintf 'omp:%s\\n' "$*" >> "$COMMAND_LOG"\n`);
+    chmodSync(join(commands, 'npm'), 0o755);
+    chmodSync(join(commands, 'omp'), 0o755);
+    const result = spawnSync('bash', [join(plugin, 'install.sh'), '--plugin'], {
+      cwd: root, encoding: 'utf8', env: { ...process.env, PATH: `${commands}:${process.env.PATH}`, COMMAND_LOG: log },
+    });
+    assert.equal(result.status, 0, result.stderr);
+    const calls = readFileSync(log, 'utf8').trim().split('\n');
+    assert.equal(calls[0], `npm:--prefix ${plugin} ci --ignore-scripts`);
+    assert.equal(calls[1], `omp:plugin link ${plugin}`);
+    assert.match(result.stdout, /plugin v3\.0\.0-preview\.1; runner v2\.0\.3/);
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
 test('install diagnostic identifies current and stale project plugin copies', () => {
@@ -311,7 +337,7 @@ test('install diagnostic identifies current and stale project plugin copies', ()
     assert.equal(good.status, 0, good.stderr);
     const report=JSON.parse(good.stdout);
     assert.equal(report.pluginCopies.length,1);
-    assert.equal(report.pluginCopies[0].version,'2.0.3');
+    assert.equal(report.pluginCopies[0].version,'3.0.0-preview.1');
     assert.equal(report.issues.length,0,JSON.stringify(report.issues));
     rmSync(join(install, 'omp-playwright-fast'));
     const stale=join(root,'old-plugin');
@@ -374,11 +400,11 @@ test('extension: uses Node runner and surfaces failed subprocesses as tool error
     assert.ok(tool?.execute, 'extension tool must register');
     const spectreManage = tools.get('spectre_manage');
     assert.ok(spectreManage?.execute, 'spectre_manage adapter must register');
-    const ctx = { cwd: root, ui: { notify: (message) => { assert.match(message, /v2\.0\.3/); } } };
+    const ctx = { cwd: root, ui: { notify: (message) => { assert.match(message, /v3\.0\.0-preview\.1/); assert.match(message, /runner v2\.0\.3/); } } };
     const managedVersion = await spectreManage.execute('manage-version', { action: 'version' }, undefined, undefined, ctx);
-    assert.match(managedVersion.content[0].text, /Playwright Fast runner v2\.0\.3/);
+    assert.match(managedVersion.content[0].text, /Playwright Fast v2 runner v2\.0\.3/);
     const version = await tool.execute('call-0', { action: 'version' }, undefined, undefined, ctx);
-    assert.match(version.content[0].text, /plugin v2\.0\.3/);
+    assert.match(version.content[0].text, /plugin v3\.0\.0-preview\.1; runnerVersion=v2\.0\.3/);
     assert.match(version.content[0].text, /src\/main\.mjs/);
     await command.handler('version', ctx);
     assert.equal(messages, 0, 'version command must not consume an LLM turn');

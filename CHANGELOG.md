@@ -1,6 +1,9 @@
-# Unreleased M0 safety maintenance
+# v3.0.0-preview.1 — SPECTRE core preview
+- Keep existing v2 Playwright workflows available through `pw-smart` and `/pw-fast`; identify the plugin as v3.0.0-preview.1 and its runner as v2.0.3.
+- Link installation provisions pinned plugin dependencies with `npm ci --ignore-scripts` when absent, without installing OS packages or browser binaries.
 
-- Require Node.js 24+ for the OMP extension. Node 20 and 22 remain on v2.0.3 until migration support exists.
+
+- Require Node.js 24+ for the v3.0.0-preview.1 OMP extension; the v2.0.3 runner remains directly usable with Node 20 and 22.
 - Add the v3 core-preview dashboard launcher through `node bin/spectre.mjs dashboard` and `node bin/spectre-dashboard.mjs`, with `--lan`, `--host`, `--port`, `--config`, and `--data`. Loopback remains the default; `--lan` is required for a private LAN bind. The first start prints one administrator token, and hashed config credentials bind roles on the server.
 - Add loopback metadata sessions and explicit Chromium sessions through `browser_open`. Main-document control discovery is bounded and read-only. Browser clicks and actions are not supported; the LAN dashboard shares a private SQLite database with a loopback-only service and opens no browser debug port.
 - Document SQLite backup and restore with `spectre backup --data PATH --out PATH` and `spectre restore --data PATH --from PATH`. Backup and replacement restore use SQLite's backup API, refuse overwrite, and require a new `--backup PATH` when replacing existing data. v2 `pw-smart` and `/pw-fast` commands remain available. Cross-device LAN access needs manual testing per network; optional M5/M6 adapters are not included. This remains a preview, not a GA claim.

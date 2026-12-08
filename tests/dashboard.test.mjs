@@ -183,6 +183,10 @@ test('M4 dashboard serves drilldowns and administrator settings', async () => {
     const settings = await fetch(`${dashboard.url}/v1/settings`, { headers });
     assert.equal(settings.status, 200);
     assert.equal((await settings.json()).retention_days, 30);
+    const methodDenied = await fetch(`${dashboard.url}/v1/settings`, { method: 'POST', headers: { ...headers, origin: 'http://attacker.example', 'content-type': 'application/json' }, body: JSON.stringify({ retention_days: 12 }) });
+    assert.equal(methodDenied.status, 403);
+    const unsupportedMethod = await fetch(`${dashboard.url}/v1/settings`, { method: 'PUT', headers });
+    assert.equal(unsupportedMethod.status, 405);
     const denied = await fetch(`${dashboard.url}/v1/settings`, { method: 'PATCH', headers: { authorization: 'Bearer viewer-token', 'x-spectre-role': 'administrator', 'content-type': 'application/json' }, body: JSON.stringify({ retention_days: 7 }) });
     assert.equal(denied.status, 403);
     const updated = await fetch(`${dashboard.url}/v1/settings`, { method: 'PATCH', headers: { ...headers, 'x-spectre-role': 'viewer', 'content-type': 'application/json' }, body: JSON.stringify({ retention_days: 7 }) });

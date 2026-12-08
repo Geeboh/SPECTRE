@@ -1,6 +1,6 @@
 {
   "name": "omp-playwright-fast",
-  "version": "2.0.3",
+  "version": "3.0.0-preview.1",
   "private": true,
   "description": "OMP Playwright smart browser QA plugin: Chromium, Firefox, WebKit, impact analysis, bounded workers, timings",
   "type": "module",

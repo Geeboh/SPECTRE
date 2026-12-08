@@ -218,3 +218,24 @@ test('M2 browser session rejects redirects outside the allowlist and closes Chro
     await new Promise(resolve => destination.server.close(resolve));
   }
 });
+test('browser session closes and fails before inspecting an untrusted post-start navigation', async () => {
+  const destination = http.createServer((_req, res) => res.end('<title>outside</title>'));
+  await new Promise(resolve => destination.listen(0, '127.0.0.1', resolve));
+  const destinationUrl = `http://127.0.0.1:${destination.address().port}/`;
+  const source = http.createServer((_req, res) => res.end(`<script>setTimeout(() => location.href = '${destinationUrl}', 250)</script><title>inside</title>`));
+  await new Promise(resolve => source.listen(0, '127.0.0.1', resolve));
+  const sourceUrl = `http://127.0.0.1:${source.address().port}/`;
+  const manager = new BrowserSessionManager();
+  let session;
+  try {
+    session = await manager.open({ url: sourceUrl, allowedOrigins: [new URL(sourceUrl).origin] });
+    await new Promise(resolve => setTimeout(resolve, 1000));
+    await assert.rejects(() => manager.inspect(session.session_id), error => error.code === 'UNTRUSTED_ORIGIN');
+    assert.equal((await manager.close(session.session_id)).state, 'closed');
+    assert.equal((await manager.close(session.session_id)).state, 'closed');
+  } finally {
+    if (session) await manager.close(session.session_id).catch(() => {});
+    await new Promise(resolve => source.close(resolve));
+    await new Promise(resolve => destination.close(resolve));
+  }
+});

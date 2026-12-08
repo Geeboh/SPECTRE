@@ -2,7 +2,8 @@ import type { ExtensionAPI } from '@oh-my-pi/pi-coding-agent';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
-const PLUGIN_VERSION = '2.0.3';
+const PLUGIN_VERSION = '3.0.0-preview.1';
+const RUNNER_VERSION = '2.0.3';
 const script = fileURLToPath(new URL('../bin/pw-smart.mjs', import.meta.url));
 const actions = ['version', 'doctor', 'setup', 'plan', 'run', 'debug'] as const;
 const profiles = ['quick', 'smoke', 'affected', 'failed', 'matrix', 'full'] as const;
@@ -79,7 +80,7 @@ export default function (pi: ExtensionAPI) {
     async execute(_id, params, signal, _onUpdate, ctx) {
       // In-process identity check detects stale extension modules and never launches OMP, Node or an LLM.
       if (params.action === 'version') {
-        return { content: [{ type: 'text', text: `Playwright Fast plugin v${PLUGIN_VERSION}; extension=${fileURLToPath(import.meta.url)}; runner=${script}; node=${nodeRuntime}` }], details: { pluginVersion: PLUGIN_VERSION } };
+        return { content: [{ type: 'text', text: `Playwright Fast plugin v${PLUGIN_VERSION}; runnerVersion=v${RUNNER_VERSION}; extension=${fileURLToPath(import.meta.url)}; runnerPath=${script}; node=${nodeRuntime}` }], details: { pluginVersion: PLUGIN_VERSION, runnerVersion: RUNNER_VERSION } };
       }
       const args = runnerArgs(params.action, params);
       const result = await execute(ctx.cwd, args, signal);
@@ -117,7 +118,7 @@ export default function (pi: ExtensionAPI) {
       // Command dispatches a reproducible QA workflow through the agent; it does not silently execute shell code.
       const safe = input.trim() || 'plan --profile affected';
       if (safe === 'version') {
-        ctx.ui.notify(`Playwright Fast plugin v${PLUGIN_VERSION} loaded from ${fileURLToPath(import.meta.url)}`, 'info');
+        ctx.ui.notify(`Playwright Fast plugin v${PLUGIN_VERSION}; runner v${RUNNER_VERSION}; loaded from ${fileURLToPath(import.meta.url)}`, 'info');
         return;
       }
       pi.sendMessage({ customType: 'playwright-fast-request', content: `Use playwright_fast to perform: ${safe}. Work in ${ctx.cwd}. Report measured results; do not claim success on skipped runs.`, display: true, attribution: 'user' });

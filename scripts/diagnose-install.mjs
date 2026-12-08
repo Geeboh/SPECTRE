@@ -7,7 +7,7 @@ import { existsSync, lstatSync, realpathSync, readdirSync, readFileSync } from '
 import { homedir } from 'node:os';
 import { resolve, join, dirname } from 'node:path';
 
-const EXPECTED = '2.0.3';
+const EXPECTED = '3.0.0-preview.1';
 const PLUGIN = 'omp-playwright-fast';
 const args = process.argv.slice(2);
 let project = process.cwd();

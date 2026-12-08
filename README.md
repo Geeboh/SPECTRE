@@ -1,8 +1,8 @@
-# OMP Playwright Fast v2.0.3 — plugin-first browser QA
+# OMP Playwright Fast v3.0.0-preview.1 — plugin-first browser QA
 
-> **v2.0.3 release:** Adds debug console capture and bounded inspection alongside the existing version fingerprinting and diagnostics.
+> **v3.0.0-preview.1 core preview:** Adds the SPECTRE dashboard launcher and loopback service. The established v2 Playwright runner remains available as `pw-smart` and `/pw-fast` (runner v2.0.3).
 
-A reusable OMP plugin bundling a discoverable skill, slash command, model-callable browser QA tool, and smart CLI. v2 upgrades the earlier standalone v1 skill. No Python dependency. The v3 core preview adds a pinned Playwright runtime; browser binaries remain an explicit setup step.
+A reusable OMP plugin bundling a discoverable skill, slash command, model-callable browser QA tool, and smart CLI. v2 upgraded the earlier standalone v1 skill. No Python dependency. The v3 core preview adds a pinned Playwright runtime; browser binaries remain an explicit setup step.
 
 ## Upgrade and verify loaded plugin (important)
 
@@ -12,31 +12,27 @@ The observed `unknown flag: --browser`, `No default model selected`, and mislead
 `Exit: 0 / doctor failed` messages stem from launching nested OMP instead of the
 Playwright runner. Removing `--browser` or configuring another model will not fix it.
 
-**Preferred repair:** Keep the plugin in a stable directory, extract v2.0.3 there, relink to that exact directory, then fully restart the OMP PROCESS (not merely the model session). For example, from the parent containing `omp-playwright-fast-v2/`:
+**Preferred repair:** Keep the v3.0.0-preview.1 plugin in a stable directory, relink to that exact directory, then fully restart the OMP PROCESS (not merely the model session).
 
 ```bash
 # Back up local edits first if you modified the plugin.
-unzip -o /path/to/omp-playwright-fast-v2.0.3.zip
-# Explicitly set the global plugin link to this corrected location.
-cd omp-playwright-fast-v2
+cd /path/to/omp-playwright-fast
 node scripts/diagnose-install.mjs --project /code/tadaproject/The-Adaptive-Disaster-Appliance
-omp plugin link "$PWD"
-# QUIT all OMP processes that can hold this old extension, then start a fresh OMP process.
+./install.sh --plugin
+# QUIT all OMP processes that can hold the old extension, then start a fresh OMP process.
 # In fresh OMP: /pw-fast version
 ```
 
 Relinking the same package name with `omp plugin link "$PWD"` updates its global link. Project plugin copies and native `.omp/extensions` may still shadow or duplicate it: the diagnostic identifies common locations but does not delete them. Inspect them before removing anything. If you are using named OMP profiles or unusual config roots, also inspect `omp plugin list` for the exact active profile.
 
-v2.0.3 explicitly starts `node` (never `process.execPath`) for the CLI runner,
+The v2.0.3 runner explicitly starts `node` (never `process.execPath`) for the CLI runner,
 reports failed subprocesses as failed tools, and safely formats subprocess errors.
-The current OMP extension requires Node.js 24+; Node 20 and 22 users must keep v2.0.3
-until a migration-compatible extension path is available. If Node.js 24+ is installed
-somewhere else, set `OMP_PLAYWRIGHT_NODE=/absolute/path/to/node` **before starting OMP**.
+The v3.0.0-preview.1 extension requires Node.js 24+. Node 20 and 22 users can keep using the v2.0.3 runner directly. If Node.js 24+ is installed elsewhere, set `OMP_PLAYWRIGHT_NODE=/absolute/path/to/node` **before starting OMP**.
 
 Verification in the target web project, in a **new OMP process**:
 
 ```text
-/pw-fast version   # MUST report v2.0.3 and the loaded extension path
+/pw-fast version   # MUST report plugin v3.0.0-preview.1 and runner v2.0.3
 /pw-fast version
 /pw-fast doctor
 /pw-fast plan --profile affected --browser chromium
@@ -68,13 +64,13 @@ verification in the actual project.
 ## Install (recommended)
 
 ```bash
-unzip omp-playwright-fast-v2.0.3.zip
-cd omp-playwright-fast-v2
+unzip /path/to/omp-playwright-fast-v3.0.0-preview.1.zip
+cd omp-playwright-fast
 ./install.sh --plugin
 # equivalent: omp plugin link "$PWD"
 ```
 
-Plugin links target a local directory; **do not delete or move the extracted folder after linking**. For distribution, publish to a git repository with package.json and then install by a pinned git ref (e.g. `omp plugin install 'git+https://github.com/ORG/REPO.git#v2.0.3'` once it exists). No remote repo is assumed to exist yet. Restart OMP or reload plugins after installation. Check `omp plugin list`.
+Plugin links target a local directory; **do not delete or move the extracted folder after linking**. The installer runs `npm ci --ignore-scripts` when plugin dependencies are absent, then links the package. This installs pinned package dependencies without running package lifecycle scripts or installing OS packages or browser binaries. Restart OMP or reload plugins after installation. Check `omp plugin list`.
 
 Standalone fallback (does not register extension tools): `./install.sh --global-skill` or `./install.sh --project-skill /code/project`. Avoid installing both copies under the same skill name; native skill locations have higher discovery priority than plugin-bundled skills.
 

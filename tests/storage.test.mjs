@@ -90,6 +90,19 @@ test('GA storage removes staged backup artifacts after backup failure', async ()
   }
 });
 
+test('GA storage rejects backups inside the active-store registry', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'spectre-storage-'));
+  const file = join(root, 'state.db');
+  const store = new PersistentStore(file);
+  try {
+    await assert.rejects(store.backup(join(`${file}.spectre-active`, 'backup.db')), /active-store registry/);
+    assert.deepEqual(readdirSync(`${file}.spectre-active`).filter(name => name.startsWith('.spectre-backup-')), []);
+  } finally {
+    store.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('GA storage restores a verified backup into an absent destination', async () => {
   const root = mkdtempSync(join(tmpdir(), 'spectre-restore-'));
   const source = join(root, 'source.db');
@@ -278,12 +291,38 @@ test('GA evidence export redacts sensitive fields and refuses overwrite', async 
   const store = new PersistentStore(join(root, 'state.db'));
   const destination = join(root, 'export', 'evidence.json');
   try {
-    store.put('job', 'j_export', { job_id: 'j_export', state: 'queued', token: 'secret-token', value: 'secret-value', safe: 'visible' });
+    store.put('job', 'j_export', {
+      job_id: 'j_export',
+      state: 'queued',
+      token: 'secret-token',
+      value: 'secret-value',
+      api_key: 'secret-api-key',
+      apiKey: 'secret-apiKey',
+      private_key: 'secret-private-key',
+      privateKey: 'secret-privateKey',
+      safe: 'visible',
+      items: Array.from({ length: 130 }, (_, index) => index),
+    });
     const result = exportRedacted(store, destination);
     const content = (await import('node:fs')).readFileSync(destination, 'utf8');
+    const exported = JSON.parse(content);
     assert.equal(result.bytes, Buffer.byteLength(content));
     assert.match(content, /REDACTED/);
-    assert.doesNotMatch(content, /secret-token|secret-value/);
+    assert.doesNotMatch(content, /secret-token|secret-value|secret-api-key|secret-apiKey|secret-private-key|secret-privateKey/);
+    assert.deepEqual(exported.records[0].payload, {
+      job_id: 'j_export',
+      state: 'queued',
+      token: '[REDACTED]',
+      value: '[REDACTED]',
+      api_key: '[REDACTED]',
+      apiKey: '[REDACTED]',
+      private_key: '[REDACTED]',
+      privateKey: '[REDACTED]',
+      safe: 'visible',
+      items: Array.from({ length: 128 }, (_, index) => index),
+    });
+    assert.deepEqual(exported.truncation, { max_entries: 128, records: [{ kind: 'job', id: 'j_export', paths: ['/items'] }] });
+    assert.deepEqual(readdirSync(join(root, 'export')), ['evidence.json']);
     assert.throws(() => exportRedacted(store, destination), /already exists/);
   } finally {
     store.close();

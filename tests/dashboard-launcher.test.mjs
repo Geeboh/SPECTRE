@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { spawn, spawnSync } from 'node:child_process';
+import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -11,8 +12,8 @@ import { test } from 'node:test';
 const launcher = fileURLToPath(new URL('../bin/spectre-dashboard.mjs', import.meta.url));
 const dispatcher = fileURLToPath(new URL('../bin/spectre.mjs', import.meta.url));
 
-function launch(args, env = process.env) {
-  const child = spawn(process.execPath, [launcher, ...args], { stdio: ['ignore', 'pipe', 'pipe'], env });
+function launch(args, env = process.env, executable = launcher) {
+  const child = spawn(process.execPath, [executable, ...args], { stdio: ['ignore', 'pipe', 'pipe'], env });
   let stdout = '';
   let stderr = '';
   child.stdout.setEncoding('utf8').on('data', chunk => { stdout += chunk; });
@@ -52,13 +53,42 @@ async function stop(handle) {
 test('dashboard help works through direct and spectre launchers', () => {
   const direct = spawnSync(process.execPath, [launcher, '--help'], { encoding: 'utf8' });
   assert.equal(direct.status, 0, direct.stderr);
+  assert.match(direct.stdout, /--insecure-lan/);
+  assert.match(direct.stdout, /bearer tokens are sent without TLS/);
   assert.match(direct.stdout, /--rotate-token/);
   assert.match(direct.stdout, /--data PATH/);
   const routed = spawnSync(process.execPath, [dispatcher, 'dashboard', '--help'], { encoding: 'utf8' });
   assert.equal(routed.status, 0, routed.stderr);
   assert.match(routed.stdout, /--config/);
+  assert.match(routed.stdout, /--insecure-lan/);
   assert.match(routed.stdout, /--rotate-token/);
   assert.match(routed.stdout, /--data PATH/);
+});
+
+test('spectre dashboard streams readiness JSON and keeps running', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'spectre-dashboard-dispatch-'));
+  let handle;
+  try {
+    handle = launch(['dashboard', '--config', join(root, 'auth.json'), '--data', join(root, 'state.db'), '--port', '0'], process.env, dispatcher);
+    const ready = await handle.ready;
+    assert.equal(ready.status, 'listening');
+    assert.equal(handle.child.exitCode, null);
+  } finally {
+    if (handle) await stop(handle).catch(() => {});
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('LAN HTTP requires explicit insecure opt-in', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'spectre-dashboard-lan-'));
+  try {
+    const result = spawnSync(process.execPath, [launcher, '--lan', '--host', '10.0.0.1', '--config', join(root, 'auth.json'), '--data', join(root, 'state.db')], { encoding: 'utf8' });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /non-loopback HTTP requires --insecure-lan/);
+    await assert.rejects(stat(join(root, 'auth.json')), { code: 'ENOENT' });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 test('dashboard launcher rejects malformed data paths', () => {
@@ -210,6 +240,34 @@ test('dashboard launcher writes hashed bootstrap credentials and only prints tok
     await rm(root, { recursive: true, force: true });
   }
 });
+test('dashboard token rotation leaves config unchanged when either server cannot bind', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'spectre-dashboard-rotate-bind-'));
+  const configPath = join(root, 'auth.json');
+  const dataPath = join(root, 'state.db');
+  const first = launch(['--config', configPath, '--data', dataPath, '--port', '0']);
+  let blocker;
+  try {
+    await first.ready;
+    await stop(first);
+    const config = JSON.parse(await readFile(configPath, 'utf8'));
+    blocker = createServer();
+    await new Promise((resolve, reject) => {
+      blocker.once('error', reject);
+      blocker.listen(0, '127.0.0.1', resolve);
+    });
+    config.bind = { host: '127.0.0.1', port: blocker.address().port };
+    await writeFile(configPath, `${JSON.stringify(config)}\n`);
+    const before = await readFile(configPath);
+    const result = spawnSync(process.execPath, [launcher, '--rotate-token', '--config', configPath, '--data', dataPath], { encoding: 'utf8' });
+    assert.equal(result.status, 1);
+    assert.deepEqual(await readFile(configPath), before);
+  } finally {
+    await stop(first).catch(() => {});
+    if (blocker?.listening) await new Promise(resolve => blocker.close(resolve));
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('dashboard launcher rejects caller-supplied tokens', () => {
   const result = spawnSync(process.execPath, [launcher, '--token', 'caller-token'], { encoding: 'utf8' });
   assert.equal(result.status, 1);

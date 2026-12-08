@@ -204,12 +204,14 @@ test('service marks persisted live browser sessions failed after restart', async
     capabilities: [],
     browser_backed: true,
   };
+  const createdBrowserSession = { ...browserSession, session_id: 's_browser_created', state: 'created', revision: 0 };
   const legacySession = {
     ...browserSession,
     session_id: 's_legacy_recovered',
   };
   delete legacySession.browser_backed;
   store.put('session', browserSession.session_id, browserSession);
+  store.put('session', createdBrowserSession.session_id, createdBrowserSession);
   store.put('session', legacySession.session_id, legacySession);
   let opened = 0;
   const browserSessionManager = { open: async () => { opened++; }, closeAll: async () => {} };
@@ -218,11 +220,15 @@ test('service marks persisted live browser sessions failed after restart', async
     const response = await fetch(`${service.url}/v1/sessions`);
     const { sessions } = await response.json();
     const recoveredBrowser = sessions.find(session => session.session_id === browserSession.session_id);
+    const recoveredCreated = sessions.find(session => session.session_id === createdBrowserSession.session_id);
     const recoveredLegacy = sessions.find(session => session.session_id === legacySession.session_id);
     assert.equal(recoveredBrowser.state, 'failed');
     assert.equal(recoveredBrowser.revision, 4);
     assert.equal(store.get('session', browserSession.session_id).state, 'failed');
     assert.equal(store.get('session', browserSession.session_id).revision, 4);
+    assert.equal(recoveredCreated.state, 'failed');
+    assert.equal(recoveredCreated.revision, 1);
+    assert.equal(store.get('session', createdBrowserSession.session_id).state, 'failed');
     assert.equal(recoveredLegacy.state, 'ready');
     assert.equal(recoveredLegacy.revision, 3);
     assert.equal(recoveredBrowser.context_id, null);
@@ -565,5 +571,55 @@ test('service closes browser after ready-state persistence failure', async () =>
     assert.equal(JSON.stringify(error).includes('bs_private'), false);
   } finally {
     await service.stop();
+  }
+});
+test('service fails browser-backed sessions after an untrusted post-start navigation', async () => {
+  const destination = http.createServer((_req, res) => res.end('<title>outside</title>'));
+  await new Promise(resolve => destination.listen(0, '127.0.0.1', resolve));
+  const destinationUrl = `http://127.0.0.1:${destination.address().port}/`;
+  const source = http.createServer((_req, res) => res.end(`<script>setTimeout(() => location.href = '${destinationUrl}', 250)</script><title>inside</title>`));
+  await new Promise(resolve => source.listen(0, '127.0.0.1', resolve));
+  const sourceUrl = `http://127.0.0.1:${source.address().port}/`;
+  const service = await startService({ port: 0 });
+  try {
+    const create = await fetch(`${service.url}/v1/sessions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ project_id: 'browser-origin-project', allowed_origins: [new URL(sourceUrl).origin], browser_open: { url: sourceUrl } }),
+    });
+    const { session } = await create.json();
+    assert.equal(create.status, 201);
+    await new Promise(resolve => setTimeout(resolve, 1000));
+    const response = await fetch(`${service.url}/v1/sessions/${session.session_id}/browser/controls/discover`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ revision: session.revision }),
+    });
+    assert.equal(response.status, 400);
+    assert.equal((await response.json()).error.code, 'UNTRUSTED_ORIGIN');
+    const listed = await (await fetch(`${service.url}/v1/sessions`)).json();
+    assert.equal(listed.sessions.find(item => item.session_id === session.session_id).state, 'failed');
+  } finally {
+    await service.stop();
+    await new Promise(resolve => source.close(resolve));
+    await new Promise(resolve => destination.close(resolve));
+  }
+});
+test('service rejects requests while shutdown is waiting for browser cleanup', async () => {
+  let enterCloseAll;
+  let releaseCloseAll;
+  const entered = new Promise(resolve => { enterCloseAll = resolve; });
+  const gate = new Promise(resolve => { releaseCloseAll = resolve; });
+  const browserSessionManager = { closeAll: async () => { enterCloseAll(); await gate; } };
+  const service = await startService({ port: 0, browserSessionManager });
+  const stopping = service.stop();
+  try {
+    await entered;
+    const response = await fetch(`${service.url}/v1/health`);
+    assert.equal(response.status, 503);
+    assert.equal((await response.json()).error.code, 'SERVICE_STOPPING');
+  } finally {
+    releaseCloseAll();
+    await stopping;
   }
 });

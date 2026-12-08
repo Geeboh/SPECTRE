@@ -137,7 +137,7 @@ if (!browsers.includes(opts.browser)) die('invalid browser');
 if (opts.workers != null && (!/^\d+$/.test(String(opts.workers)) || +opts.workers<1 || +opts.workers>32)) die('workers must be 1..32');
 if (!/^\d+$/.test(String(opts.lines)) || +opts.lines<1 || +opts.lines>10000) die('lines must be 1..10000');
 const packagePresent = existsSync('package.json');
-if (command === 'version') { console.log(`Playwright Fast runner v${RUNNER_VERSION}`); process.exit(0); }
+if (command === 'version') { console.log(`Playwright Fast v2 runner v${RUNNER_VERSION}`); process.exit(0); }
 if (command === 'debug') {
   const consolePath = resolve(DIR, 'last-run.console.log');
   if (!existsSync(consolePath)) die('no captured console output; run Playwright first');

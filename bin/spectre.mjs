@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
 
@@ -17,10 +17,20 @@ if (!isDashboard && !isDataCommand && !action) {
 const bin = dirname(fileURLToPath(import.meta.url));
 const runner = resolve(bin, isDashboard ? 'spectre-dashboard.mjs' : isDataCommand ? 'spectre-data.mjs' : 'pw-smart.mjs');
 const forwardedArgs = isDashboard ? args : isDataCommand ? [command, ...args] : [action, ...args];
-const result = spawnSync(process.execPath, [runner, ...forwardedArgs], { cwd: process.cwd(), encoding: 'utf8' });
-if (result.stdout) process.stdout.write(result.stdout);
-if (result.stderr) process.stderr.write(result.stderr);
-if (result.error) {
-  console.error(`ERROR: ${isDashboard ? 'dashboard launcher' : 'compatibility adapter'} failed: ${result.error.message}`);
+if (isDashboard) {
+  const child = spawn(process.execPath, [runner, ...forwardedArgs], { cwd: process.cwd(), stdio: 'inherit' });
+  const stopChild = signal => child.kill(signal);
+  process.once('SIGINT', () => stopChild('SIGINT'));
+  process.once('SIGTERM', () => stopChild('SIGTERM'));
+  child.once('error', error => {
+    console.error(`ERROR: dashboard launcher failed: ${error.message}`);
+    process.exitCode = 1;
+  });
+  child.once('exit', code => { process.exitCode = code ?? 1; });
+} else {
+  const result = spawnSync(process.execPath, [runner, ...forwardedArgs], { cwd: process.cwd(), encoding: 'utf8' });
+  if (result.stdout) process.stdout.write(result.stdout);
+  if (result.stderr) process.stderr.write(result.stderr);
+  if (result.error) console.error(`ERROR: compatibility adapter failed: ${result.error.message}`);
+  process.exit(result.status ?? 1);
 }
-process.exit(result.status ?? 1);

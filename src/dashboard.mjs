@@ -58,7 +58,7 @@ export async function startDashboard({ host = '127.0.0.1', port = DEFAULT_PORT, 
     if (req.headers.host?.toLowerCase() !== requestUrl.host.toLowerCase()) {
       return json(res, 421, { schema_version: '1.0', error: { code: 'MISDIRECTED_REQUEST', message: 'Host does not match dashboard address' }, truncated: false });
     }
-    if (req.method === 'PATCH' && req.headers.origin !== undefined && req.headers.origin !== requestUrl.origin) {
+    if (req.method !== 'GET' && req.headers.origin !== undefined && req.headers.origin !== requestUrl.origin) {
       return json(res, 403, { schema_version: '1.0', error: { code: 'ORIGIN_FORBIDDEN', message: 'origin does not match dashboard origin' }, truncated: false });
     }
     const pathname = new URL(req.url ?? '/', requestUrl).pathname;
@@ -96,6 +96,10 @@ export async function startDashboard({ host = '127.0.0.1', port = DEFAULT_PORT, 
     }
     if (pathname === '/v1/settings') {
       if (req.method === 'GET') return json(res, 200, { schema_version: '1.0', ...dashboardSettings });
+      if (req.method !== 'PATCH') {
+        res.setHeader('allow', 'GET, PATCH');
+        return json(res, 405, { schema_version: '1.0', error: { code: 'METHOD_NOT_ALLOWED', message: 'settings accepts GET and PATCH' }, truncated: false });
+      }
       if (principal.role !== 'administrator') return json(res, 403, { schema_version: '1.0', error: { code: 'PERMISSION_DENIED', message: 'administrator role required' }, truncated: false });
       let body = '';
       req.on('data', chunk => { body += chunk; if (Buffer.byteLength(body) > 64 * 1024) req.destroy(); });

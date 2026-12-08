@@ -276,6 +276,7 @@ async function readJson(req) {
 
 async function handleRequest(req, res, service) {
   const { sessionManager, jobManager, capabilityReport, store } = service;
+  if (service.stopping) return json(res, 503, errorBody('SERVICE_STOPPING', 'service is stopping'));
   if ((req.url ?? '').length > MAX_URL_LENGTH) return json(res, 414, errorBody('URI_TOO_LONG', 'request URL exceeds the service limit'));
   const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
   if (pathname === '/v1/health') {
@@ -352,7 +353,7 @@ export async function startService({ host = '127.0.0.1', port, capabilities, ses
   if (store) {
     for (const session of store.list('session')) {
       const restored = sessionManager.restore(session);
-      if (restored.browser_backed === true && ['starting', 'ready', 'busy', 'closing'].includes(restored.state)) {
+      if (restored.browser_backed === true && ['created', 'starting', 'ready', 'busy', 'closing'].includes(restored.state)) {
         const failed = sessionManager.transition(restored.session_id, restored.revision, 'failed');
         store.put('session', failed.session_id, failed);
       }
@@ -384,6 +385,17 @@ export async function startService({ host = '127.0.0.1', port, capabilities, ses
     store,
     stopping: false,
   };
+  browserSessionManager.on?.('failed', browserSessionId => {
+    const sessionId = [...service.browserSessions].find(([, id]) => id === browserSessionId)?.[0];
+    if (!sessionId) return;
+    service.browserSessions.delete(sessionId);
+    try {
+      const current = sessionManager.get(sessionId);
+      if (!['starting', 'ready'].includes(current.state)) return;
+      const failed = sessionManager.transition(sessionId, current.revision, 'failed');
+      store?.put('session', sessionId, failed);
+    } catch {}
+  });
   const server = http.createServer((req, res) => {
     void handleRequest(req, res, service).catch(error => {
       if (res.destroyed || res.writableEnded) return;

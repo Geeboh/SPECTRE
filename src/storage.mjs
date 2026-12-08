@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { backup as sqliteBackup, DatabaseSync } from 'node:sqlite';
 import { closeSync, fsyncSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve, sep } from 'node:path';
 
 const MAX_RECORD_BYTES = 64 * 1024;
 
@@ -132,16 +132,20 @@ function syncDirectory(directory) {
   try {
     descriptor = openSync(directory, 'r');
     fsyncSync(descriptor);
-  } catch {
-    return;
   } finally {
     if (descriptor !== undefined) closeSync(descriptor);
   }
 }
 
-async function writeBackup(database, destination) {
+async function writeBackup(database, destination, activeDatabase) {
   required(destination, 'destination');
   const target = resolve(destination);
+  if (activeDatabase) {
+    const registry = `${canonicalDatabasePath(activeDatabase)}.spectre-active`;
+    if (target === registry || target.startsWith(`${registry}${sep}`)) {
+      throw new Error('backup destination cannot be inside the active-store registry');
+    }
+  }
   if (lstatOrNull(target)) throw new Error('backup destination already exists');
   mkdirSync(dirname(target), { recursive: true });
   const staging = mkdtempSync(join(dirname(target), '.spectre-backup-'));
@@ -174,7 +178,7 @@ export async function backupDatabase(source, destination) {
   const database = new DatabaseSync(sourceFile, { readOnly: true });
   try {
     assertIntegrity(database, 'backup source');
-    await writeBackup(database, destination);
+    await writeBackup(database, destination, sourceFile);
     return { source: sourceFile, destination: resolve(destination) };
   } finally {
     database.close();
@@ -225,7 +229,7 @@ export async function restoreDatabase(source, destination, { backup } = {}) {
         throw new Error('restore destination changed during operation');
       }
       targetDb = new DatabaseSync(databasePath);
-      await writeBackup(targetDb, backupPath);
+      await writeBackup(targetDb, backupPath, databasePath);
       targetDb.close();
       targetDb = null;
       for (const suffix of ['-wal', '-shm', '-journal']) {
@@ -334,7 +338,7 @@ export class PersistentStore {
   }
 
   async backup(destination) {
-    return writeBackup(this.#db, destination);
+    return writeBackup(this.#db, destination, this.#file);
   }
   integrityCheck() {
     return this.#db.prepare('PRAGMA integrity_check(1)').get().integrity_check === 'ok';
