@@ -2,7 +2,7 @@
 
 **Status:** RFC / implementation plan, not shipped functionality  
 **Repository baseline inspected:** SPECTRE main, v3.0.0-preview.1 (December 2026)  
-**Owner:** SPECTRE; preserve Playwright Fast v2 runner and /pw-fast compatibility  
+**Owner:** SPECTRE; retire deprecated Playwright Fast command/tool/CLI identity at SPECTRE 3.0 GA. Preserve underlying QA behavior during migration, not the old public aliases.  
 **Intent:** Make a running browser a live *design playground* for LLMs, and let a human watch agents experiment from the SPECTRE dashboard.
 
 ## Product goal
@@ -31,7 +31,7 @@ The browser remains open through normal experiment iterations; source files rema
 - `src/dashboard.mjs` and `src/dashboard-ui.mjs` have an authenticated dashboard and metadata-only event updates. Browser content is **not** presently streamed.
 - `src/evidence.mjs` provides redacted exports; `src/main.ts` registers OMP tools.
 - The package pins Playwright; browser binaries are installed as a separate opt-in step.
-- The current plugin and dashboard are v3.0.0-preview.1. The legacy v2 Playwright runner remains available.
+- The current plugin and dashboard are v3.0.0-preview.1. The legacy v2 Playwright runner remains available *in the preview*. Its public commands/tool identities are to be removed by SPECTRE 3.0 GA, after the canonical replacements are verified.
 - No verified live mutation/undo, visual A/B candidate lab, screenshot viewer, agent action feed, source-promotion validator or integrated multi-agent design tournament exists.
 
 The new subsystem must extend these capabilities, not fork another browser automation stack. Playwright controls first; optional Chromium CDP only where needed. Do not open public Chrome remote-debugging endpoints.
@@ -60,7 +60,7 @@ Add a permissioned **Live Lab** navigation view, distinguishable from the existi
 
 ## 2. Core Lab contract
 
-Prefer a new typed `spectre_lab` OMP tool plus explicit local endpoints and `spectre lab ...` CLI entry point. Consider `/spectre lab` as a UX shortcut if the installed OMP version supports it; verify the real tool registrations. Suggested operations:
+Prefer a new typed `spectre_lab` OMP tool plus explicit local endpoints and `spectre lab ...` CLI entry point. Implement `/spectre` as the canonical OMP command with `/spectre lab`, `/spectre test`, `/spectre doctor` and appropriate subcommands; verify actual registration and parameters against the installed OMP version. Suggested operations:
 
 - `start`: bind authorized project, dev-server URL, origin allowlist, browser engine, viewport and baseline hash; open/reuse managed session.
 - `inspect`: target by stable selector/element reference; return match count, DOM neighborhood, accessible name, box model, computed styles, CSS variables, overflow, text visibility/occlusion evidence, focus and console errors. Bound all returns. Report whether selector is ambiguous.
@@ -133,7 +133,32 @@ START: director freezes target URL, source commit/hash, baseline image,
 7. **Performance:** bound browser contexts, screenshots/frame bytes, streaming bandwidth, FPS, context CPU and memory, queue depth, token-output sizes and test concurrency. Profile the dashboard as well as the target app.
 8. **No quality shortcut:** injection results are prototypes. A clean browser without injected CSS must verify the integrated source; include mobile, keyboard, reduced motion and relevant states.
 
-## 6. Incremental implementation milestones
+## 6. SPECTRE 3.0 GA: one name, one public interface
+
+This **Live Lab milestone is the cutover point** from the historical *OMP Playwright Fast* product identity to **SPECTRE**. No long-lived aliases, dual command trees, or parallel legacy skills should ship in SPECTRE 3.0 GA. Keep the test engine and verified functionality; delete the deprecated public entry points only after the SPECTRE equivalents work end-to-end.
+
+Canonical public API at GA:
+
+| Deprecated preview/v2 interface | SPECTRE GA replacement | Requirement |
+| --- | --- | --- |
+| `/pw-fast` | `/spectre` (`/spectre test`, `/spectre plan`, `/spectre doctor`, `/spectre lab`) | One discoverable OMP command with complete usage/help |
+| `playwright_fast` | `spectre_manage` for QA/administration and `spectre_lab` for live browser work | Typed model-callable tools; ensure full former run/setup/plan/doctor/matrix functionality is available, via explicit SPECTRE operations |
+| `omp-pw-fast` and `bin/pw-smart.mjs` | `spectre` (canonical bin) and `bin/spectre.mjs` | Port existing CLI runner implementation behind the new identity; no old executable name in the GA package |
+| `skills/playwright-fast`, `/skill:playwright-fast` | `skills/spectre`, `/skill:spectre` | Rename skill metadata, templates, skill discovery hints, install/uninstall, and agent guidance |
+| `pw-fast.sh` and related legacy scripts | Supported `spectre` CLI equivalents, or remove when unneeded | No dead wrappers or hidden command aliases |
+| `AGENTS.snippet.md` and README instructions referencing Playwright Fast | SPECTRE-only guidance | No stale training instructions causing the model to invoke removed tools |
+
+Implementation policy:
+
+1. **Introduce** the canonical SPECTRE commands/tools and use them for all new Live Lab milestones from the beginning; do not create new `pw-*` endpoints.
+2. **Feature parity before removal:** map all supported legacy test actions and options to the canonical `spectre` CLI and `spectre_manage`, preserving test selection, screenshots, reports, logs, impact analysis, worker limits, cancellation and failure propagation. Existing `bin/spectre.mjs` is currently a compatibility adapter to `pw-smart.mjs`; move the engine under a SPECTRE-named internal module before removing that runner.
+3. **GA cutover:** explicitly delete/deregister `/pw-fast`, `playwright_fast`, old plugin executable `omp-pw-fast`, old skill paths and `pw-smart.mjs` **from the GA distribution** after the new paths pass real host tests. Do not silently preserve compatibility aliases that could be shadowed by an older install.
+4. **Safe upgrades:** document breaking-change notice and exact old→new invocation examples. Installation/update doctor must *detect* old plugin links, duplicate extensions, native skill copies and `AGENTS.md` references, show their paths and guided remediation, but must not delete user-managed files or modify foreign checkouts without explicit authority. Restart OMP after extension replacement; test actual loaded version.
+5. **Single source of truth:** manifest, CLI help, plugin tool names, dashboard branding, docs, changelog and tests identify SPECTRE consistently. Accept historical *Playwright* only as the underlying browser automation technology and in migration notes; not as a command brand.
+6. **Release gates:** the v3 GA check confirms the SPECTRE command/tool/skill registrations exist and work, the deprecated registrations/aliases are absent, migration instructions work on a v2→v3 fixture, and runtime tests still exercise Chromium/Firefox/WebKit where supported. Never report GA while compatibility fragments remain unintentionally available.
+7. **Version and authority:** this is an intentionally breaking API change targeted at **SPECTRE 3.0 GA**. Preview builds may retain old commands until the release gate passes. The RFC itself does not authorize uninstalling a running user's old copy, publishing a release, or merging protected branches.
+
+## 7. Incremental implementation milestones
 
 **M0 — Preflight/contracts.** Verify the current repository/OMP compatibility, exact sessions/dashboard architecture and browser capabilities. Freeze schemas, permission boundary, baseline performance and acceptance tests. Do not overwrite existing work or silently reconfigure the host.
 
@@ -147,7 +172,9 @@ START: director freezes target URL, source commit/hash, baseline image,
 
 **M5 — Source promotion and clean verification.** Trace accepted declarations to source, produce proposal, change code via sole integrator, remove injections and run clean-browser Playwright QA. Record mismatches and rollback.
 
-**M6 — Hardening and release.** Test auth/LAN/TLS, origin redirects, cancellation, frame backpressure, resource leak detection, install/update/rollback, package parity, documentation, representative mobile/responsive QA and release checks. Keep incomplete preview features labelled preview.
+**M6 — SPECTRE consolidation and breaking-name cutover.** Remove the deprecated /pw-fast, playwright_fast, omp-pw-fast, pw-smart and playwright-fast skill interfaces from the GA package, after establishing full parity in /spectre, spectre_manage, spectre_lab and the canonical spectre CLI. Ensure no old labels remain in active command/help/discovery surfaces; retain only explicit migration notes. Add installer diagnostic and documented upgrade path. Verify absence of legacy registrations, no loss of QA functionality, and actual loaded OMP plugin identity.
+
+**M7 — Hardening and SPECTRE 3.0 GA readiness.** Test auth/LAN/TLS, origin redirects, cancellation, frame backpressure, resource leak detection, install/update/rollback, package parity, v2→v3 migration, documentation, representative mobile/responsive QA and release checks. No GA claim until M6 cutover and live browser demo are proven. Keep incomplete features explicitly labelled preview.
 
 ### Acceptance tests (minimum)
 
@@ -161,12 +188,12 @@ START: director freezes target URL, source commit/hash, baseline image,
 - **LAB-08:** Mobile desktop layouts, reduced motion, keyboard focus, CSS overflow and console/network sanity are checked where relevant.
 - **LAB-09:** Unauthorized watcher cannot obtain frames; viewer role cannot mutate, public/LAN exposure does not grant operator authority, no content escapes via evidence export.
 - **LAB-10:** High-rate sessions remain within configurable frame bandwidth/memory and backpressure budgets; all browser contexts and handles close upon cancellation/shutdown.
-- **LAB-11:** Existing SPECTRE v3 dashboard, browser service, /pw-fast and v2 runner tests remain green, with no unsupported success assertions.
+- **LAB-11:** Existing browser QA features (impact selection, runner, evidence, cancellation, browser matrix) remain functional through the **SPECTRE** interfaces; all canonical tool/CLI/skill/command registrations pass in the actual OMP host. Deprecated /pw-fast, playwright_fast, pw-smart/omp-pw-fast and legacy skill registrations are *absent* in the GA distribution; a migration diagnostic identifies stale user-installed versions.
 - **LAB-12:** A real app demonstrator proves initial render → repeated live experimentation → review → source patch → clean verification; retain evidence and timestamped metrics.
 
 **Measurement:** Record wall-clock time from first change to verified source, number of source edits/browser launches, browser CPU/memory, agent tokens if obtainable, screenshots/frame rate, retry count, and operator interactions. Compare against a scripted traditional edit/rebuild workflow, using the same task and environment; publish facts, not invented savings.
 
-## 7. Recommended end-state UX
+## 8. Recommended end-state UX
 
 Typical OMP instruction:
 
@@ -197,10 +224,10 @@ Watching: [Director] [A: Geometry] [B: Mask] [C: Motion] [Compare]
 
 The viewer is not a fake static mockup: implementation must render real frames from authorized SPECTRE browser sessions, with revision-aware overlays and meaningful live status.
 
-## 8. Explicit exclusions in first release
+## 9. Explicit exclusions in first release
 
 Do not implement a general remote desktop, general-purpose arbitrary DevTools script injection, public proxy, remote browser cloud, autonomous purchase/login workflow, desktop screen capture, persistent video recording by default, cross-account browser collaboration or automatic push/merge. Broader browser engine support may follow qualification; Chromium is enough for the first live playground. Use existing GitHub permissions/policies for any future publication.
 
 ## Definition of done
 
-The visible dashboard and agent tool both work in a clean SPECTRE installation, not merely in unit mocks. A person can **watch the live browser update repeatedly**, inspect the CSS experiments, compare independent candidates, see a real reviewer decision, and see the final source-render match without any injected style. All tests and honest limitations documented; preserve original tests and runner behavior.
+The visible dashboard and agent tool both work in a clean SPECTRE installation, not merely in unit mocks. A person can **watch the live browser update repeatedly**, inspect the CSS experiments, compare independent candidates, see a real reviewer decision, and see the final source-render match without any injected style. All tests and honest limitations documented; preserve original browser test behavior behind **SPECTRE-only** public interfaces, with the GA migration gate and deprecated-command removal verified.
