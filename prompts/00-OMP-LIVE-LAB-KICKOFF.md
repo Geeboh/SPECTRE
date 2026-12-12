@@ -5,9 +5,9 @@ Use this as the authoritative implementation handoff for SPECTRE. **This handoff
 ## Start here
 
 1. Work in `Geeboh/SPECTRE`, on an isolated new implementation worktree/branch based on the latest reviewed base. **Do not overwrite another agent's active worktree.**
-2. Read `docs/rfcs/SPECTRE-LIVE-LAB.md` completely, then inspect current repository `AGENTS*`, source, tests, package/OMP registration, dashboards, browser service, install/update logic and current Git status.
+2. Read `docs/rfcs/SPECTRE-LIVE-LAB.md` **and** `docs/rfcs/SPECTRE-ZERO-FRICTION-LIFECYCLE.md` completely, then inspect current repository `AGENTS*`, source, tests, package/OMP registration, dashboards, browser service, install/update logic and current Git status.
 3. Verify the installed OMP version, API/plugin contract, Playwright versions, browser binaries and any `workflowz` runtime before selecting implementation adapters. Do not assume capabilities from documentation or package names. Use existing SPECTRE managed browser sessions and dashboard primitives.
-4. Prepare a short, testable implementation plan for M0–M7 and LAB-01–LAB-12, with a frozen contract, file ownership, dependencies and concrete acceptance test commands. One director owns integration.
+4. Prepare a short, testable implementation plan for M0–M7, LAB-01–LAB-12 and LIFE-01–LIFE-14, with a frozen contract, file ownership, dependencies and concrete acceptance test commands. One director owns integration.
 5. Build a running, real-browser demonstration early and maintain progress/evidence. The goal is a **watchable** LLM design playground, not static screenshots or a renamed test runner.
 
 ## Product invariants
@@ -51,6 +51,10 @@ Remove from the GA package and tool registration:
 
 **Migration:** provide a v2→v3 CLI/OMP mapping, explicit breaking-change warnings, diagnostic tooling to locate stale global/project plugins, extensions, skills and AGENTS references, and verified update/uninstall. Do not silently remove user-managed installations or force-rewrite unrelated config. A fresh OMP process must load exactly one SPECTRE plugin, and an old `/pw-fast` must not be registered by the new GA package. Older separately installed versions should be *detected* and explicitly reported, not conflated with a bug in current SPECTRE.
 
+**Mandatory lifecycle UX:** Complete the separate zero-friction lifecycle contract. Normal supported Linux experience at GA must be one verified release-bootstrap command to install, `spectre update` to upgrade, `spectre uninstall` to remove while preserving data, and `spectre uninstall --purge` for explicitly confirmed data deletion. The planned bootstrap asset URL in the lifecycle RFC is **not yet published**. Do not invent working release links. Installer automatically provisions safe user-local Node 24+ if necessary, pinned dependencies, Chromium, persistent application location, local dashboard, active OMP plugin and SPECTRE-only tool registrations. It detects and safely migrates owned legacy installations; preserves config/state/backups; checks readiness. Updates stage, snapshot, verify, activate and automatically roll back failed migrations. Uninstall removes only owned components. No manual npm/browser/OMP linking/AGENTS editing should remain on the standard happy path. Focused approval only for required privileged, unowned, privacy-sensitive or destructive changes.
+
+**Current known gap:** main's `install.sh` currently requires OMP/npm/Node, links from its extracted working directory and does not automatically install browser binaries; `spectre-lifecycle.mjs` currently needs explicit update source/target paths and does not unregister the OMP plugin on uninstall. These preview behaviors MUST be replaced for GA; don't label them completed.
+
 **Versioning:** v3.0.0-preview.1 is the verified initial baseline; GA is a release target, not a claimed current build. Do not publish releases or merge the default branch without authorized release procedure.
 
 ## Milestone order and gates
@@ -62,7 +66,7 @@ Remove from the GA package and tool registration:
 - **M4:** adaptive multi-agent design/review/repair loop with workflowz integration where qualified.
 - **M5:** source-promotion protocol and clean-browser verification with impacted Playwright testing.
 - **M6:** SPECTRE command/tool/CLI/skill cutover, legacy interface **removal**, migration/compatibility tests.
-- **M7:** end-to-end security/privacy/observability/performance/installation/upgrade/rollback testing and documented GA readiness.
+- **M7:** genuinely one-command Linux install/update/uninstall; automatic runtime/Chromium/OMP setup, old-plugin migration, transactional updates/rollback, default data-preserving uninstall and LIFE-01–LIFE-14 gates, plus end-to-end security/privacy/observability/performance and documented GA readiness.
 
 After every milestone, record actual tested behaviors, screenshots or measurement IDs, failures and unresolved defects. Continue until specified gates pass or a precise genuine blocker remains, without claiming an asynchronous future completion. Preserve existing working code and unrelated worktrees.
 
@@ -78,7 +82,8 @@ On an authorized local test page:
 7. Verify in a clean browser with NO injected styles, on desktop/mobile and reduced-motion as applicable; run impacted tests.
 8. Demonstrate cancel/reconnect/stale frame behavior and cleanup; show dashboard progress and candidate history.
 9. Run SPECTRE GA naming tests: `spectre`, `/spectre`, `spectre_manage`, `spectre_lab`, and `spectre` skill exist; legacy `/pw-fast`, `playwright_fast` and old binaries/skills are **not** registered or shipped. Browser QA behavior remains intact.
-10. Provide accurate test results, source/commit references, code coverage where available, performance facts and migration/rollback instructions.
+10. Demonstrate the entire lifecycle from outside the checkout: release bootstrap installs working CLI/browser/dashboard/OMP without manual dependency commands; `spectre update` handles safe migration and rolls back a simulated failure; `spectre uninstall` removes owned installations and leaves user data intact. Include privileged-dependency/unmanaged-copy safety cases. Pass LIFE-01–LIFE-14.
+11. Provide accurate test results, source/commit references, code coverage where available, performance facts and migration/rollback instructions.
 
 ## Operator-facing example goal
 
