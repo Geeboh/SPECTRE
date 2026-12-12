@@ -158,9 +158,15 @@ Implementation policy:
 6. **Release gates:** the v3 GA check confirms the SPECTRE command/tool/skill registrations exist and work, the deprecated registrations/aliases are absent, migration instructions work on a v2→v3 fixture, and runtime tests still exercise Chromium/Firefox/WebKit where supported. Never report GA while compatibility fragments remain unintentionally available.
 7. **Version and authority:** this is an intentionally breaking API change targeted at **SPECTRE 3.0 GA**. Preview builds may retain old commands until the release gate passes. The RFC itself does not authorize uninstalling a running user's old copy, publishing a release, or merging protected branches.
 
+### Mandatory one-command lifecycle
+
+**SPECTRE 3.0 GA must also make installation, upgrade and uninstall automatic for ordinary users.** The authoritative implementation/acceptance contract is [SPECTRE-ZERO-FRICTION-LIFECYCLE.md](SPECTRE-ZERO-FRICTION-LIFECYCLE.md). Its planned release interface is one bootstrap command followed by `spectre update` and `spectre uninstall` (data preserved by default); the bootstrap release URL is not published yet. Installer must automatically manage safe prerequisites, private Node runtime if needed, pinned Playwright/Chromium, OMP integration, legacy alias migration, config/SQLite backup, secure dashboard startup, health verification, rollback and owned-file cleanup. Never leave the user manually relinking plugins, installing browsers, copying AGENTS snippets, or troubleshooting stale versions. Only genuine privileged, non-owned, privacy-sensitive or destructive steps may require focused confirmation. Preserve active agents/work and prefer user-local installation.
+
+Independent lifecycle gates **LIFE-01 through LIFE-14** are release blockers alongside LAB-01 through LAB-12. A successful build in a developer's checkout does not prove the supported install/update/uninstall path.
+
 ## 7. Incremental implementation milestones
 
-**M0 — Preflight/contracts.** Verify the current repository/OMP compatibility, exact sessions/dashboard architecture and browser capabilities. Freeze schemas, permission boundary, baseline performance and acceptance tests. Do not overwrite existing work or silently reconfigure the host.
+**M0 — Preflight/contracts.** Verify the current repository/OMP compatibility, exact sessions/dashboard architecture and browser capabilities. Freeze schemas, permission boundary, baseline performance, LAB-01–LAB-12 and LIFE-01–LIFE-14 acceptance tests; audit existing install.sh and spectre-lifecycle.mjs early so release packaging does not become an afterthought. Do not overwrite existing work or silently reconfigure the host.
 
 **M1 — Real Live Viewer (must be first visible deliverable).** Add a dashboard Live Lab view; connect an authorized managed Chromium session; display genuine screenshots that update on agent actions and are visibly marked LIVE/stale. Show action/event ticker and inspector target highlight. Verify there is no mock video, leaked bearer token, open CDP port or unreadable mobile layout.
 
@@ -172,9 +178,9 @@ Implementation policy:
 
 **M5 — Source promotion and clean verification.** Trace accepted declarations to source, produce proposal, change code via sole integrator, remove injections and run clean-browser Playwright QA. Record mismatches and rollback.
 
-**M6 — SPECTRE consolidation and breaking-name cutover.** Remove the deprecated /pw-fast, playwright_fast, omp-pw-fast, pw-smart and playwright-fast skill interfaces from the GA package, after establishing full parity in /spectre, spectre_manage, spectre_lab and the canonical spectre CLI. Ensure no old labels remain in active command/help/discovery surfaces; retain only explicit migration notes. Add installer diagnostic and documented upgrade path. Verify absence of legacy registrations, no loss of QA functionality, and actual loaded OMP plugin identity.
+**M6 — SPECTRE consolidation and breaking-name cutover.** Remove the deprecated /pw-fast, playwright_fast, omp-pw-fast, pw-smart and playwright-fast skill interfaces from the GA package, after establishing full parity in /spectre, spectre_manage, spectre_lab and the canonical spectre CLI. Ensure no old labels remain in active command/help/discovery surfaces; retain only explicit migration notes. The automatic installer/updater must identify, back up and migrate owned legacy instances; report ambiguous foreign conflicts with focused permission rather than requiring manual surgery. Verify absence of legacy registrations, no loss of QA functionality, and actual loaded OMP plugin identity.
 
-**M7 — Hardening and SPECTRE 3.0 GA readiness.** Test auth/LAN/TLS, origin redirects, cancellation, frame backpressure, resource leak detection, install/update/rollback, package parity, v2→v3 migration, documentation, representative mobile/responsive QA and release checks. No GA claim until M6 cutover and live browser demo are proven. Keep incomplete features explicitly labelled preview.
+**M7 — One-command lifecycle, hardening and SPECTRE 3.0 GA readiness.** Implement the complete zero-friction lifecycle contract: build and verify versioned release bootstrap asset, one-command install, automatic safe prerequisites and Chromium, owned OMP integration/migration, one-command update with transactional backup/health rollback, and one-command uninstall with default data preservation. Run LIFE-01–LIFE-14 on clean and upgrade fixtures, plus auth/LAN/TLS, origin redirects, cancellation, frame backpressure, resource leaks, package parity, documentation and responsive QA. No GA claim until M6 cutover, real live browser demo **and** automatic lifecycle gates are proven. Keep incomplete features explicitly labelled preview.
 
 ### Acceptance tests (minimum)
 
@@ -190,6 +196,8 @@ Implementation policy:
 - **LAB-10:** High-rate sessions remain within configurable frame bandwidth/memory and backpressure budgets; all browser contexts and handles close upon cancellation/shutdown.
 - **LAB-11:** Existing browser QA features (impact selection, runner, evidence, cancellation, browser matrix) remain functional through the **SPECTRE** interfaces; all canonical tool/CLI/skill/command registrations pass in the actual OMP host. Deprecated /pw-fast, playwright_fast, pw-smart/omp-pw-fast and legacy skill registrations are *absent* in the GA distribution; a migration diagnostic identifies stale user-installed versions.
 - **LAB-12:** A real app demonstrator proves initial render → repeated live experimentation → review → source patch → clean verification; retain evidence and timestamped metrics.
+
+**Lifecycle acceptance:** Run LIFE-01–LIFE-14 from the linked lifecycle contract, including installed-from-outside-repo, Node runtime bootstrap, Chromium installation, running OMP migration, update failure rollback, and uninstall-with-data-retained.
 
 **Measurement:** Record wall-clock time from first change to verified source, number of source edits/browser launches, browser CPU/memory, agent tokens if obtainable, screenshots/frame rate, retry count, and operator interactions. Compare against a scripted traditional edit/rebuild workflow, using the same task and environment; publish facts, not invented savings.
 
