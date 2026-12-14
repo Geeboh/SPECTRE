@@ -94,6 +94,10 @@ Routine update must be a **single** operation; no manual download, unzip, npm co
 | LIFE-13 | Install/upgrade/uninstall all work from outside the repository and from a different working directory, without requiring source checkout or copying snippets into AGENTS.md. |
 | LIFE-14 | The final `spectre status` and dashboard System view accurately distinguish installed, verified, active, restart-required, degraded and rolled-back states, showing a human-friendly next step only when genuinely needed. |
 
+## Model-independent self-test (permanent cross-cutting requirement)
+
+The installer and updater must run deterministic SPECTRE diagnostics and self-test **without an LLM, model choice, API key, OMP conversation or inference requests**. `spectre doctor --json` is read-only; `spectre selftest [--json|--full]` launches a disposable local fixture and real browser and verifies lifecycle cleanup. Reports distinguish static package checks (S0), executable local qualification (S1), actual OMP host registration when a supported model-free interface exists (S2), and separately authorized model-backed invocation (S3). If OMP cannot expose loading without model setup, record blocked_by_host rather than failing or misrepresenting local SPECTRE tests. This requirement is enforced by SELF-01–SELF-10 in `docs/rfcs/SPECTRE-MODEL-INDEPENDENT-SELFTEST.md` and applies to all future releases. Passing S0/S1 does not waive live OMP LIFE/LAB gates.
+
 ## 7. Definition of done
 
 **A successful release must be operable by a non-developer.** The user should execute one install command, see an actual dashboard with a working browser, and immediately use `/spectre` from an available OMP host. Future changes require only `spectre update`; removal requires only `spectre uninstall`. Every safe required dependency, runtime, browser, upgrade/migration and local-service step is automatic. Only privileged, privacy-sensitive, unmanaged-file or destructive actions may require focused permission.
