@@ -236,6 +236,10 @@ The viewer is not a fake static mockup: implementation must render real frames f
 
 Do not implement a general remote desktop, general-purpose arbitrary DevTools script injection, public proxy, remote browser cloud, autonomous purchase/login workflow, desktop screen capture, persistent video recording by default, cross-account browser collaboration or automatic push/merge. Broader browser engine support may follow qualification; Chromium is enough for the first live playground. Use existing GitHub permissions/policies for any future publication.
 
+## Permanent architecture cross-reference
+
+SPECTRE Live Lab depends on the mandatory, model-independent SPECTRE health and self-test contract in `docs/rfcs/SPECTRE-MODEL-INDEPENDENT-SELFTEST.md` (SELF-01–SELF-10). A test host without authorized LLM inference must still qualify the local browser and dashboard with a shipped deterministic fixture; real OMP registration and model-backed invocation remain separate evidence levels. This is a release gate, not an optional later enhancement.
+
 ## Definition of done
 
 The visible dashboard and agent tool both work in a clean SPECTRE installation, not merely in unit mocks. A person can **watch the live browser update repeatedly**, inspect the CSS experiments, compare independent candidates, see a real reviewer decision, and see the final source-render match without any injected style. All tests and honest limitations documented; preserve original browser test behavior behind **SPECTRE-only** public interfaces, with the GA migration gate and deprecated-command removal verified.
