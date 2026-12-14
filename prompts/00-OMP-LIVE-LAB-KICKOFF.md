@@ -5,10 +5,14 @@ Use this as the authoritative implementation handoff for SPECTRE. **This handoff
 ## Start here
 
 1. Work in `Geeboh/SPECTRE`, on an isolated new implementation worktree/branch based on the latest reviewed base. **Do not overwrite another agent's active worktree.**
-2. Read `docs/rfcs/SPECTRE-LIVE-LAB.md` **and** `docs/rfcs/SPECTRE-ZERO-FRICTION-LIFECYCLE.md` completely, then inspect current repository `AGENTS*`, source, tests, package/OMP registration, dashboards, browser service, install/update logic and current Git status.
+2. Read all three permanent contracts: `docs/rfcs/SPECTRE-LIVE-LAB.md`, `docs/rfcs/SPECTRE-ZERO-FRICTION-LIFECYCLE.md`, and `docs/rfcs/SPECTRE-MODEL-INDEPENDENT-SELFTEST.md` completely, then inspect current repository `AGENTS*`, source, tests, package/OMP registration, dashboards, browser service, install/update logic and current Git status.
 3. Verify the installed OMP version, API/plugin contract, Playwright versions, browser binaries and any `workflowz` runtime before selecting implementation adapters. Do not assume capabilities from documentation or package names. Use existing SPECTRE managed browser sessions and dashboard primitives.
-4. Prepare a short, testable implementation plan for M0–M7, LAB-01–LAB-12 and LIFE-01–LIFE-14, with a frozen contract, file ownership, dependencies and concrete acceptance test commands. One director owns integration.
+4. Prepare a short, testable implementation plan for M0–M7, LAB-01–LAB-12, LIFE-01–LIFE-14, and SELF-01–SELF-10, with a frozen contract, file ownership, dependencies and concrete acceptance test commands. One director owns integration.
 5. Build a running, real-browser demonstration early and maintain progress/evidence. The goal is a **watchable** LLM design playground, not static screenshots or a renamed test runner.
+
+## Permanent model-independent qualification invariant
+
+SPECTRE's deterministic `spectre doctor --json`, `spectre selftest`, `spectre selftest --json` and `spectre selftest --full` must work without an LLM, model provider, API key, OMP profile or paid inference. Ship a self-contained fixture and test real local browser/service/dashboard startup, CSS inspection, screenshots and owned-process cleanup. S0 static, S1 real local runtime, S2 genuine OMP host plugin loading (if host permits model-free introspection) and S3 authorized model-backed tool invocation are **separate** test results. Do not claim a fake OMP fixture or static inspection satisfies actual OMP integration. Where OMP exits before command dispatch with `No default model selected`, classify S2/S3 as blocked and continue S0/S1 without repeated retries. Implement SELF-01–SELF-10 as permanent GA release gates; add to existing T1 acceptance tracking without resetting E182.
 
 ## Product invariants
 
