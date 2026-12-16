@@ -40,11 +40,12 @@ function validateDashboardTls(tls) {
   }
 }
 
-export async function startDashboard({ host = '127.0.0.1', port = DEFAULT_PORT, credentials, overview, sessionManager, jobManager, store, sessions, runs, evidence, settings = {}, tls } = {}) {
+export async function startDashboard({ host = '127.0.0.1', port = DEFAULT_PORT, credentials, overview, sessionManager, jobManager, store, sessions, runs, evidence, settings = {}, onSettingsChange, tls } = {}) {
   if (!isAllowedDashboardHost(host)) throw new Error('dashboard host must be loopback or a private IPv4 interface');
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('dashboard port must be an integer from 0 to 65535');
   validateDashboardCredentials(credentials);
   validateDashboardTls(tls);
+  if (onSettingsChange !== undefined && typeof onSettingsChange !== 'function') throw new Error('onSettingsChange must be a function');
   const overviewProvider = overview ?? (() => ({ sessions: store ? store.list('session') : sessions ? sessions() : sessionManager?.list() ?? [], jobs: store ? store.list('job') : runs ? runs() : jobManager?.list() ?? [] }));
   const sessionProvider = sessions ?? (() => store ? store.list('session') : sessionManager?.list() ?? []);
   const runProvider = runs ?? (() => store ? store.list('job') : jobManager?.list() ?? []);
@@ -121,7 +122,9 @@ export async function startDashboard({ host = '127.0.0.1', port = DEFAULT_PORT, 
               if (typeof value !== 'string' || value.length > 64) throw new Error(`invalid ${key}`);
             } else if (!Number.isInteger(value) || value < 1 || value > (key === 'retention_days' ? 3650 : 32)) throw new Error(`invalid ${key}`);
           }
+          onSettingsChange?.({ ...dashboardSettings, ...patch });
           Object.assign(dashboardSettings, patch);
+          publishEvent({ type: 'settings.changed', summary: 'dashboard settings updated' });
           json(res, 200, { schema_version: '1.0', ...dashboardSettings });
         } catch (error) {
           json(res, 400, { schema_version: '1.0', error: { code: 'INVALID_INPUT', message: String(error.message).slice(0, 256) }, truncated: false });

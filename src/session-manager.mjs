@@ -84,4 +84,14 @@ export class SessionManager {
     this.#sessions.set(sessionId, next);
     return copy(next);
   }
+  pruneBefore(before) {
+    let removed = 0;
+    for (const [sessionId, session] of this.#sessions) {
+      if (session.created_at >= before || ['starting', 'ready', 'busy', 'closing'].includes(session.state)) continue;
+      this.#sessions.delete(sessionId);
+      removed++;
+    }
+    return removed;
+  }
+
 }
