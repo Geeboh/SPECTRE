@@ -5,7 +5,7 @@ Linux x86-64 release candidate. Not a GA release. The archive was built from an 
 ## Download
 
 - [Linux x86-64 archive](https://github.com/Geeboh/SPECTRE/releases/download/v3.0.0-rc.2/spectre-3.0.0-rc.2-linux-x64.tar.gz)
-- [SHA-256 sidecar](https://github.com/Geeboh/SPECTRE/releases/download/v3.0.0-rc.2/spectre-3.0.0-rc.2-linux-x64.tar.gz.sha256)
+- [SHA-256 sidecar](https://github.com/Geeboh/SPECTRE/releases/download/v3.0.0-rc.2/spectre-3.0.0-rc.2-linux-x64.tar.gz.sha256?cachebust=rc2-portable)
 - SHA-256: `67fee7066a9fd8889374d11499f778c01d688180f72a2a46d55e8574a42f1335`
 
 ## Install

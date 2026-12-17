@@ -54,7 +54,7 @@ The archive was built from the uncommitted RC1 package-tree snapshot at `/tmp/sp
 
 ## RC2 release page
 
-Target URL: https://github.com/Geeboh/SPECTRE/releases/tag/v3.0.0-rc.2. Publication is pending.
+Published GitHub prerelease: https://github.com/Geeboh/SPECTRE/releases/tag/v3.0.0-rc.2. Tag `v3.0.0-rc.2` resolves to source commit `5d2c9f7f155fe48319aa97f9f2e8918574683f6b`. The Linux x86-64 archive and checksum sidecar are linked on the release page.
 
 ## Current commands and limits
 
@@ -73,4 +73,4 @@ An isolated Linux x86_64 probe used Node.js 24.23.0, OMP 19.7.0, and the actual 
 
 The RC2 local-candidate results above supersede the earlier statement that no version 3 artifact evidence existed. Public bootstrap acquisition and managed Node download remain unverified. No supported OS matrix is declared, and no other target is claimed.
 
-The RC2 source reconciliation is committed locally as `5d2c9f7f155fe48319aa97f9f2e8918574683f6b`. Local main has 25 commits absent upstream and one upstream-only commit. The release tag will target a separate non-overwriting release branch; upstream main remains unchanged. The archive SHA-256 remains `67fee7066a9fd8889374d11499f778c01d688180f72a2a46d55e8574a42f1335`.
+The source commit was created after the archive build from the uncommitted package snapshot. The archive remains byte-for-byte unchanged at SHA-256 `67fee7066a9fd8889374d11499f778c01d688180f72a2a46d55e8574a42f1335`. The published checksum sidecar uses the archive's relative filename and verifies with `sha256sum -c`. The release branch is `release/spectre-3.0.0-rc.2`; upstream `main` remains unchanged. Public bootstrap and managed Node download remain unverified.
