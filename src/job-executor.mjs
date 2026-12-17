@@ -7,7 +7,7 @@ import { validateCommandResult } from './contracts.mjs';
 export const MAX_EXECUTOR_OUTPUT_BYTES = 16 * 1024;
 const MAX_REPORT_BYTES = 64 * 1024;
 const DEFAULT_KILL_WAIT_MS = 750;
-const RUNNER_PATH = resolve(fileURLToPath(new URL('../bin/pw-smart.mjs', import.meta.url)));
+const RUNNER_PATH = resolve(fileURLToPath(new URL('./spectre-qa.mjs', import.meta.url)));
 
 function executorError(code, message) {
   const error = new Error(message);

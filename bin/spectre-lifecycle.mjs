@@ -1,7 +1,15 @@
 #!/usr/bin/env node
-import { cpSync, lstatSync, realpathSync, renameSync, rmSync, symlinkSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { closeSync, cpSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { isAbsolute, join, dirname, resolve } from 'node:path';
+import { isAbsolute, join, dirname, resolve, basename } from 'node:path';
+import { createHash, randomUUID } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
+import { inspectServiceInstances, inspectServiceRegistryOwnership, serviceRegistryPath } from '../src/service-instance-registry.mjs';
+import { dashboardConfigPath, promotionRuntimePaths } from '../src/dashboard-auth.mjs';
+import { appendLifecycleDiagnostic, exportLifecycleDiagnostics } from '../src/lifecycle-diagnostics.mjs';
+import { withServiceUpdateGate } from '../src/service-update-gate.mjs';
+import { cleanupStateMigration, holdStateMigrationLock, prepareStateMigration, recoverStateMigration, swapStateMigration } from '../src/state-migrations.mjs';
 
 export const PURGE_CONFIRMATION = 'PURGE SPECTRE DATA';
 
@@ -122,46 +130,1167 @@ export function applyUpdate({ source: sourceValue, target: targetValue }) {
   }
 }
 
+const PLUGIN_NAME = 'omp-spectre';
+
+function ompInventory({ allowMissing = false } = {}) {
+  const result = spawnSync('omp', ['plugin', 'list', '--json', '--scope', 'user'], { encoding: 'utf8', timeout: 10_000, maxBuffer: 1024 * 1024 });
+  if (allowMissing && result.error?.code === 'ENOENT') return null;
+  if (result.error || result.status !== 0) fail(`cannot verify OMP plugin inventory${result.stderr ? `: ${result.stderr.trim()}` : ''}`);
+  let inventory;
+  try { inventory = JSON.parse(result.stdout); } catch { fail('OMP plugin inventory is not valid JSON'); }
+  if (!inventory || !Array.isArray(inventory.npm) || !Array.isArray(inventory.marketplace)) fail('OMP plugin inventory has an invalid shape');
+  const marketplaceMatches = inventory.marketplace.filter(plugin => plugin?.name === PLUGIN_NAME || plugin?.id?.split('@')[0] === PLUGIN_NAME);
+  if (marketplaceMatches.length) fail('SPECTRE has a marketplace registration; refusing to remove or change it');
+  return inventory;
+}
+
+const LEGACY_PLUGIN_NAME = 'omp-playwright-fast';
+
+function legacyRegistration(inventory) {
+
+  if (!Array.isArray(inventory.marketplace)) fail('OMP marketplace inventory is invalid');
+  if (inventory.marketplace.some(plugin => plugin?.name === LEGACY_PLUGIN_NAME || plugin?.id?.split('@')[0] === LEGACY_PLUGIN_NAME)) fail('legacy marketplace registration found; refusing migration');
+  if (!Array.isArray(inventory.npm) || inventory.npm.some(row => !row || typeof row !== 'object' || (row.name === LEGACY_PLUGIN_NAME && typeof row.path !== 'string'))) fail('OMP plugin inventory cannot verify legacy registration');
+  const rows = inventory.npm.filter(row => row.name === LEGACY_PLUGIN_NAME);
+  if (rows.length > 1) fail('multiple legacy OMP registrations found; refusing migration');
+  if (!rows.length) return null;
+  try { return { rawPath: rows[0].path, path: realpathSync(rows[0].path) }; }
+  catch { fail(`legacy OMP registration path is unavailable: ${rows[0].path}`); }
+}
+
+function assertNoActiveOmpSessions() {
+  const stateHome = process.env.XDG_STATE_HOME && isAbsolute(process.env.XDG_STATE_HOME) ? process.env.XDG_STATE_HOME : join(homedir(), '.local', 'state');
+  const owners = join(stateHome, 'omp', 'run', 'session-owners');
+  let sessions;
+  try { sessions = readdirSync(owners); }
+  catch (error) { if (error.code === 'ENOENT') return; fail(`cannot inspect OMP session owners: ${error.message}`); }
+  if (!sessions.length) return;
+  const lease = spawnSync('omp', ['session', 'lease', '--json', '--', ...sessions], { encoding: 'utf8', timeout: 10_000, maxBuffer: 1024 * 1024 });
+  if (lease.error || lease.status !== 0) fail('legacy migration deferred: cannot verify OMP session leases');
+  let result;
+  try { result = JSON.parse(lease.stdout); } catch { fail('legacy migration deferred: OMP session lease response is invalid'); }
+  if (!result || !Array.isArray(result.held) || !Array.isArray(result.unknown) || result.held.length || result.unknown.length) fail('legacy migration deferred: an OMP session is active or its lease is unknown');
+}
+
+function legacyTreeDigest(root) {
+  const hash = createHash('sha256');
+  const visit = path => {
+    const info = lstatSync(path);
+    const relative = path.slice(root.length).replace(/^\//, '');
+    if (info.isSymbolicLink() || (!info.isDirectory() && !info.isFile())) fail('legacy install contains a symlink or special file; refusing migration');
+    hash.update(`${info.isDirectory() ? 'd' : 'f'}\0${relative}\0`);
+    if (info.isFile()) hash.update(readFileSync(path));
+    else for (const name of readdirSync(path).sort()) visit(join(path, name));
+  };
+  visit(root);
+  return hash.digest('hex');
+}
+
+function setPluginRegistration(name, path, present) {
+  const command = present ? ['plugin', 'install', path, '--scope', 'user'] : ['plugin', 'uninstall', name, '--scope', 'user'];
+  const result = spawnSync('omp', command, { encoding: 'utf8', timeout: 30_000, maxBuffer: 1024 * 1024 });
+  if (result.error || result.status !== 0) fail(`OMP ${present ? 'plugin install' : 'plugin removal'} failed for ${name}${result.stderr ? `: ${result.stderr.trim()}` : ''}`);
+}
+
+function pluginPath(inventory, name) {
+  if (!Array.isArray(inventory.npm) || inventory.npm.some(row => !row || typeof row !== 'object' || (row.name === name && typeof row.path !== 'string'))) fail(`OMP inventory cannot verify ${name}`);
+  const rows = inventory.npm.filter(row => row.name === name);
+  if (rows.length > 1) fail(`multiple ${name} OMP registrations found`);
+  if (!rows.length) return null;
+  try { return realpathSync(rows[0].path); } catch { fail(`${name} OMP registration path is unavailable`); }
+}
+
+function installLegacyBackup(roots, legacy) {
+  const backupParent = join(dirname(roots.manifest), 'legacy-backups');
+  const backup = join(backupParent, randomUUID());
+  mkdirSync(backupParent, { recursive: true, mode: 0o700 });
+  const parentInfo = lstatSync(backupParent);
+  if (!parentInfo.isDirectory() || parentInfo.isSymbolicLink() || (parentInfo.mode & 0o077) || realpathSync(backupParent) !== backupParent) fail('legacy backup directory is not private and owned by SPECTRE');
+  if (backup.startsWith(`${legacy.path}/`) || legacy.path.startsWith(`${backup}/`)) fail('legacy backup overlaps the source tree');
+  const sourceDigest = legacyTreeDigest(legacy.path);
+  for (const name of readdirSync(legacy.path)) cpSync(join(legacy.path, name), join(backup, name), { recursive: true, errorOnExist: true, force: false });
+  const backupDigest = legacyTreeDigest(backup);
+  if (sourceDigest !== backupDigest || sourceDigest !== legacyTreeDigest(legacy.path)) fail('legacy backup verification failed');
+  return { backup, backupDigest };
+}
+
+
 function dataPath(value) {
   return value == null ? defaultDataPath() : absolutePath(value, '--data');
 }
 
-export function purgeData(value) {
+function purgePlan(value) {
   const path = dataPath(value);
+  if (path !== defaultDataPath()) fail('--purge may remove only the default SPECTRE state database');
   const info = statOrNull(path);
-  if (!info) return { path, removed: false };
-  if (info.isSymbolicLink() || !info.isFile()) fail('--data must be a regular file');
+  if (info && (info.isSymbolicLink() || !info.isFile())) fail('--data must be a regular file');
   const sidecars = [`${path}-wal`, `${path}-shm`, `${path}.spectre-active`, `${path}.spectre-restore-lock`];
   const existingSidecars = [];
   for (const sidecar of sidecars) {
     const sidecarInfo = statOrNull(sidecar);
     if (sidecarInfo?.isSymbolicLink()) fail(`refusing to purge symlink sidecar: ${sidecar}`);
+    if (sidecarInfo && !sidecarInfo.isFile()) fail(`refusing to purge non-file sidecar: ${sidecar}`);
     if (sidecarInfo) existingSidecars.push(sidecar);
   }
-  rmSync(path);
-  for (const sidecar of existingSidecars) rmSync(sidecar, { recursive: true, force: true });
-  return { path, removed: true };
+  return { path, info, existingSidecars };
 }
 
-export function uninstall({ mode, data, confirmation } = {}) {
-  if (mode === 'keep-data') return { mode, data: dataPath(data), preserved: true, pointer: 'preserved' };
-  if (mode !== 'purge-data') fail('uninstall requires --keep-data or --purge-data');
-  if (confirmation !== PURGE_CONFIRMATION) fail(`--confirm must exactly equal ${PURGE_CONFIRMATION}`);
-  return { mode, data: purgeData(data), pointer: 'preserved' };
+function artifactRecord(path, kind, markerPath = null) {
+  const info = statOrNull(path);
+  if (!info) return null;
+  if (info.isSymbolicLink()) fail(`refusing unsafe uninstall target: ${path}`);
+  if (kind === 'generation' || kind === 'runtime' || kind === 'service-registry') {
+    if (!info.isDirectory() || realpathSync(path) !== path) fail(`refusing unsafe uninstall directory: ${path}`);
+  } else if (!info.isFile()) fail(`refusing unsafe uninstall file: ${path}`);
+  const artifact = {
+    path,
+    kind,
+    device: String(info.dev),
+    inode: String(info.ino),
+    state: 'pending'
+  };
+  if (kind === 'data') {
+    artifact.size = info.size;
+    artifact.mtimeMs = info.mtimeMs;
+  }
+  if (kind === 'launcher') {
+    artifact.sha256 = createHash('sha256').update(readFileSync(path)).digest('hex');
+  }
+  if (markerPath) artifact.markerSha256 = createHash('sha256').update(readFileSync(markerPath)).digest('hex');
+  return artifact;
 }
+
+function makeUninstallJournal(roots, manifest, mode, plan) {
+  const artifacts = [];
+  for (const path of new Set(manifest.generations ?? [manifest.installRoot])) {
+    if (path !== join(roots.generations, path.split('/').at(-1))) fail('SPECTRE generation ownership path is invalid');
+    const markerPath = join(path, '.spectre-generation.json');
+    const artifact = artifactRecord(path, 'generation', markerPath);
+    if (artifact) {
+      const marker = JSON.parse(readFileSync(markerPath, 'utf8'));
+      if (marker.name !== PLUGIN_NAME || marker.generation !== basename(path)) fail('SPECTRE generation marker is invalid; refusing uninstall');
+      artifacts.push(artifact);
+    }
+  }
+  if (manifest.cli && statOrNull(manifest.cli.path)) {
+    const launcher = artifactRecord(manifest.cli.path, 'launcher');
+    if (launcher.sha256 !== manifest.cli.sha256) fail('SPECTRE CLI launcher was modified; refusing uninstall');
+    artifacts.push(launcher);
+  }
+  if (manifest.cli?.runtime && statOrNull(manifest.cli.runtime.path)) {
+    const runtime = artifactRecord(manifest.cli.runtime.path, 'runtime', join(manifest.cli.runtime.path, '.spectre-node-runtime'));
+    if (runtime.markerSha256 !== manifest.cli.runtime.markerSha256) fail('SPECTRE managed runtime marker changed; refusing uninstall');
+    artifacts.push(runtime);
+  }
+  const registry = inspectServiceRegistryOwnership();
+  if (registry.status === 'verified') artifacts.push(artifactRecord(registry.path, 'service-registry', registry.receiptPath));
+  if (mode === 'purge-data' && plan.info) {
+    for (const path of [plan.path, ...plan.existingSidecars]) artifacts.push(artifactRecord(path, 'data'));
+  }
+  return {
+    name: PLUGIN_NAME,
+    operation: 'uninstall',
+    id: randomUUID(),
+    mode,
+    installRoot: manifest.installRoot,
+    manifest,
+    manifestSha256: createHash('sha256').update(JSON.stringify(manifest)).digest('hex'),
+    manifestState: 'pending',
+    dataPath: mode === 'purge-data' ? plan.path : null,
+    artifacts
+  };
+}
+
+function validateUninstallJournal(roots, journal) {
+  if (!journal || journal.name !== PLUGIN_NAME || journal.operation !== 'uninstall' ||
+      !/^[0-9a-f-]{36}$/.test(journal.id) || !['keep-data', 'purge-data'].includes(journal.mode) ||
+      !journal.manifest || journal.manifest.name !== PLUGIN_NAME ||
+      journal.installRoot !== journal.manifest.installRoot ||
+      journal.installRoot !== join(roots.generations, journal.manifest.generation) ||
+      journal.manifestSha256 !== createHash('sha256').update(JSON.stringify(journal.manifest)).digest('hex') ||
+      !['pending', 'removing', 'removed'].includes(journal.manifestState) || !Array.isArray(journal.artifacts)) {
+    fail('SPECTRE uninstall journal is invalid; refusing mutation');
+  }
+  const manifest = journal.manifest;
+  const generations = manifest.generations ?? [manifest.installRoot];
+  if (!Array.isArray(generations) || !generations.includes(manifest.installRoot) ||
+      generations.some(path => typeof path !== 'string' || path !== join(roots.generations, path.split('/').at(-1)))) {
+    fail('SPECTRE uninstall receipt is invalid; refusing mutation');
+  }
+  const allowed = new Map(generations.map(path => [path, 'generation']));
+  allowed.set(serviceRegistryPath(), 'service-registry');
+  if (manifest.cli) {
+    if (manifest.cli.path !== launcherPath() || !isAbsolute(manifest.cli.nodePath) || !/^[a-f0-9]{64}$/.test(manifest.cli.sha256)) fail('SPECTRE uninstall CLI receipt is invalid');
+    allowed.set(manifest.cli.path, 'launcher');
+    if (manifest.cli.runtime) {
+      const runtimePath = join(dirname(roots.generations), 'runtimes', basename(manifest.cli.runtime.path));
+      if (manifest.cli.runtime.path !== runtimePath || manifest.cli.nodePath !== join(runtimePath, 'bin', 'node') ||
+          !/^[a-f0-9]{64}$/.test(manifest.cli.runtime.markerSha256)) fail('SPECTRE uninstall runtime receipt is invalid');
+      allowed.set(runtimePath, 'runtime');
+    }
+  }
+  if (journal.mode === 'purge-data') {
+    if (journal.dataPath !== defaultDataPath()) fail('SPECTRE uninstall purge scope is invalid');
+    for (const path of [journal.dataPath, `${journal.dataPath}-wal`, `${journal.dataPath}-shm`, `${journal.dataPath}.spectre-active`, `${journal.dataPath}.spectre-restore-lock`]) allowed.set(path, 'data');
+  } else if (journal.dataPath !== null) fail('SPECTRE uninstall data scope is invalid');
+  const seen = new Set();
+  for (const artifact of journal.artifacts) {
+    if (!artifact || allowed.get(artifact.path) !== artifact.kind || seen.has(artifact.path) ||
+        !/^\d+$/.test(artifact.device) || !/^\d+$/.test(artifact.inode) ||
+        !['pending', 'removing', 'removed'].includes(artifact.state)) fail('SPECTRE uninstall artifact record is invalid');
+    if (artifact.kind === 'data' && (!Number.isSafeInteger(artifact.size) || typeof artifact.mtimeMs !== 'number')) fail('SPECTRE uninstall data identity is invalid');
+    if (artifact.kind === 'launcher' && !/^[a-f0-9]{64}$/.test(artifact.sha256)) fail('SPECTRE uninstall launcher identity is invalid');
+    if (['generation', 'runtime', 'service-registry'].includes(artifact.kind) && !/^[a-f0-9]{64}$/.test(artifact.markerSha256)) fail('SPECTRE uninstall directory identity is invalid');
+    seen.add(artifact.path);
+  }
+  return journal;
+}
+
+function removeUninstallArtifact(roots, journal, artifact) {
+  const info = statOrNull(artifact.path);
+  if (!info) {
+    if (artifact.state === 'pending') fail(`SPECTRE uninstall target disappeared before removal: ${artifact.path}`);
+    artifact.state = 'removed';
+    atomicJson(roots.journal, journal);
+    return;
+  }
+  if (String(info.dev) !== artifact.device || String(info.ino) !== artifact.inode) {
+    fail(`SPECTRE uninstall target identity changed: ${artifact.path}`);
+  }
+  if (artifact.kind === 'generation' || artifact.kind === 'runtime' || artifact.kind === 'service-registry') {
+    if (!info.isDirectory() || realpathSync(artifact.path) !== artifact.path) fail(`SPECTRE uninstall directory changed: ${artifact.path}`);
+    const markerName = artifact.kind === 'generation' ? '.spectre-generation.json' : artifact.kind === 'runtime' ? '.spectre-node-runtime' : '.spectre-service-registry.json';
+    const markerPath = join(artifact.path, markerName);
+    if (statOrNull(markerPath)) {
+      if (createHash('sha256').update(readFileSync(markerPath)).digest('hex') !== artifact.markerSha256) fail(`SPECTRE uninstall marker changed: ${artifact.path}`);
+    } else if (artifact.state === 'pending') fail(`SPECTRE uninstall marker disappeared: ${artifact.path}`);
+  } else {
+    if (!info.isFile()) fail(`SPECTRE uninstall file changed: ${artifact.path}`);
+    if (artifact.kind === 'launcher' && createHash('sha256').update(readFileSync(artifact.path)).digest('hex') !== artifact.sha256) fail(`SPECTRE CLI launcher was modified: ${artifact.path}`);
+    if (artifact.kind === 'data' && (info.size !== artifact.size || info.mtimeMs !== artifact.mtimeMs)) fail(`SPECTRE purge target changed: ${artifact.path}`);
+  }
+  if (artifact.state === 'pending') {
+    artifact.state = 'removing';
+    atomicJson(roots.journal, journal);
+  }
+  if (process.env.SPECTRE_TEST_FAIL_UNINSTALL_KIND === artifact.kind) fail(`injected uninstall failure before removing ${artifact.kind}`);
+  rmSync(artifact.path, { recursive: info.isDirectory(), force: true });
+  artifact.state = 'removed';
+  atomicJson(roots.journal, journal);
+}
+
+function retainedResources(roots, includeOwned = false) {
+  const resources = new Map();
+  const add = (path, reason, ownership = 'unverified') => {
+    if (!statOrNull(path)) return;
+    if (!resources.has(path) || ownership === 'verified') resources.set(path, { path, ownership, state: 'retained', reason });
+  };
+  const stateRoot = dirname(roots.manifest);
+  try {
+    for (const name of readdirSync(stateRoot)) {
+      const path = join(stateRoot, name);
+      if (path !== roots.manifest && path !== roots.journal) add(path, 'preserved user state; no uninstall ownership receipt');
+    }
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
+  const runtimeParent = join(dirname(roots.generations), 'runtimes');
+  add(runtimeParent, 'shared runtime parent has no ownership receipt; preserved');
+  for (const directory of [dirname(roots.generations), roots.generations, runtimeParent]) {
+    try {
+      for (const name of readdirSync(directory)) {
+        const path = join(directory, name);
+        add(path, 'not named by the active lifecycle receipt; preserved without inspection');
+      }
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+    }
+  }
+  const configDirectory = dirname(dashboardConfigPath());
+  add(configDirectory, 'SPECTRE config directory and user-managed contents are preserved because no ownership receipt proves they are SPECTRE-owned');
+  add(dashboardConfigPath(), 'preserved dashboard configuration; no uninstall ownership receipt');
+  const promotionSocket = promotionRuntimePaths(dashboardConfigPath()).socketPath;
+  add(promotionSocket, 'preserved promotion socket; no durable owner receipt proves SPECTRE ownership');
+  const registry = inspectServiceRegistryOwnership();
+  if (registry.status !== 'unavailable') {
+    add(registry.path, registry.status === 'verified' ? 'owned service registry retained after incomplete lifecycle operation' : registry.reason, registry.status === 'verified' ? 'verified' : 'unverified');
+  }
+  if (includeOwned && statOrNull(roots.manifest)) {
+    try {
+      const manifest = validateOwnedManifest(roots, readJson(roots.manifest, 'SPECTRE lifecycle manifest'));
+      add(roots.manifest, 'owned lifecycle receipt retained after incomplete operation', 'verified');
+      for (const path of [...(manifest.generations ?? [manifest.installRoot]), manifest.cli?.path, manifest.cli?.runtime?.path].filter(Boolean)) {
+        add(path, 'owned resource retained after incomplete lifecycle operation', 'verified');
+      }
+    } catch {
+      add(roots.manifest, 'lifecycle receipt could not be verified; preserved without mutation');
+    }
+  }
+  if (statOrNull(roots.journal)) {
+    try {
+      const journal = readJson(roots.journal, 'SPECTRE lifecycle journal');
+      if (journal.operation !== 'uninstall') throw new Error();
+      validateUninstallJournal(roots, journal);
+      add(roots.journal, 'owned uninstall journal retained for retry', 'verified');
+      const manifest = statOrNull(roots.manifest) ? readJson(roots.manifest, 'SPECTRE lifecycle manifest') : null;
+      if (manifest) {
+        const manifestVerified = createHash('sha256').update(JSON.stringify(manifest)).digest('hex') === journal.manifestSha256;
+        add(roots.manifest, manifestVerified ? 'owned lifecycle receipt retained for uninstall retry' : 'lifecycle receipt changed; preserved without mutation', manifestVerified ? 'verified' : 'unverified');
+      }
+      for (const artifact of journal.artifacts) {
+        const info = statOrNull(artifact.path);
+        if (!info) continue;
+        const sameIdentity = String(info.dev) === artifact.device && String(info.ino) === artifact.inode;
+        add(artifact.path, sameIdentity ? `owned ${artifact.kind} retained for uninstall retry` : 'uninstall target identity changed; preserved without mutation', sameIdentity ? 'verified' : 'unverified');
+      }
+    } catch {
+      add(roots.journal, 'lifecycle journal could not be verified; preserved without mutation');
+    }
+  }
+  const diagnostics = exportLifecycleDiagnostics(stateRoot);
+  if (diagnostics.status === 'verified') add(diagnostics.path, 'SPECTRE lifecycle diagnostics are retained for operator review', 'verified');
+  return [...resources.values()];
+}
+
+function resumeUninstall(roots, journalValue, mode, confirmation) {
+  const journal = validateUninstallJournal(roots, journalValue);
+  if (journal.mode === 'purge-data' && (mode !== 'purge-data' || confirmation !== PURGE_CONFIRMATION)) {
+    fail(`pending purge requires --purge and exact confirmation ${PURGE_CONFIRMATION}`);
+  }
+  if (journal.mode === 'keep-data' && mode !== 'keep-data') fail('finish the pending data-preserving uninstall before purging');
+  const inventory = ompInventory({ allowMissing: true });
+  const registration = inventory === null ? null : registeredRoot(inventory);
+  const standalone = integrationMode(journal.manifest) === 'standalone';
+  if (standalone ? registration !== null : inventory === null || (registration !== null && registration !== journal.installRoot)) fail('OMP registration does not match the owned SPECTRE generation; refusing mutation');
+  if (!standalone && registration === journal.installRoot) changeRegistration(journal.installRoot, null);
+  for (const artifact of journal.artifacts.filter(item => item.kind !== 'data')) removeUninstallArtifact(roots, journal, artifact);
+  const manifestInfo = statOrNull(roots.manifest);
+  if (manifestInfo) {
+    if (createHash('sha256').update(JSON.stringify(readJson(roots.manifest, 'SPECTRE lifecycle manifest'))).digest('hex') !== journal.manifestSha256) fail('SPECTRE lifecycle manifest changed during uninstall');
+    journal.manifestState = 'removing';
+    atomicJson(roots.journal, journal);
+    rmSync(roots.manifest);
+    journal.manifestState = 'removed';
+    atomicJson(roots.journal, journal);
+  } else if (journal.manifestState === 'pending') fail('SPECTRE lifecycle manifest disappeared before uninstall');
+  for (const artifact of journal.artifacts.filter(item => item.kind === 'data')) removeUninstallArtifact(roots, journal, artifact);
+  rmSync(roots.journal, { force: true });
+  const removed = [
+    ...journal.artifacts.filter(item => item.state === 'removed').map(({ path, kind }) => ({ path, kind, ownership: 'verified', state: 'removed' })),
+    { path: roots.manifest, kind: 'lifecycle-manifest', ownership: 'verified', state: 'removed' },
+    { path: roots.journal, kind: 'lifecycle-journal', ownership: 'verified', state: 'removed' },
+    ...(standalone ? [] : [{ path: journal.installRoot, kind: 'omp-registration', ownership: 'verified', state: 'removed' }]),
+  ];
+  return {
+    mode,
+    data: mode === 'keep-data' ? { path: defaultDataPath(), preserved: true } : { path: journal.dataPath, removed: journal.artifacts.some(item => item.kind === 'data') },
+    removed_resources: removed,
+    retained_resources: retainedResources(roots),
+    pluginRemoved: !standalone,
+    diagnostic: { operation: 'uninstall', status: 'verified', result: 'completed', resources_removed: removed.length }
+  };
+}
+
+export function purgeData(value) {
+  const plan = purgePlan(value);
+  if (!plan.info) return { path: plan.path, removed: false };
+  rmSync(plan.path);
+  for (const sidecar of plan.existingSidecars) rmSync(sidecar);
+  return { path: plan.path, removed: true };
+}
+
+export function uninstall({ mode = 'keep-data', data, confirmation } = {}) {
+  if (mode !== 'keep-data' && mode !== 'purge-data') fail('uninstall requires --keep-data or --purge-data');
+  if (mode === 'purge-data' && confirmation !== PURGE_CONFIRMATION) fail(`--confirm must exactly equal ${PURGE_CONFIRMATION}`);
+  const roots = lifecycleRoots();
+  verifyLifecycleRoots(roots);
+  if (statOrNull(roots.journal)) {
+    const journal = readJson(roots.journal, 'SPECTRE lifecycle journal');
+    if (journal.operation === 'uninstall') return resumeUninstall(roots, journal, mode, confirmation);
+    recoverLifecycle(roots);
+  } else recoverLifecycle(roots);
+  const inventory = ompInventory({ allowMissing: true });
+  const manifest = statOrNull(roots.manifest) ? validateOwnedManifest(roots, readJson(roots.manifest, 'SPECTRE lifecycle manifest')) : null;
+
+  if (!manifest) {
+    if (inventory && registeredRoot(inventory)) fail('SPECTRE OMP registration has no lifecycle manifest; refusing to remove it');
+    const retained = retainedResources(roots);
+    if (mode === 'keep-data') return { mode, data: { path: dataPath(data), preserved: true }, pluginRemoved: false, removed_resources: [], retained_resources: retained, diagnostic: { operation: 'uninstall', status: 'verified', result: 'no_owned_installation', resources_removed: 0 } };
+    return { mode, data: purgeData(data), pluginRemoved: false, removed_resources: [], retained_resources: retainedResources(roots), diagnostic: { operation: 'uninstall', status: 'verified', result: 'no_owned_installation', resources_removed: 0 } };
+  }
+  currentInstall(roots, inventory);
+  const plan = mode === 'purge-data' ? purgePlan(data) : null;
+  const journal = makeUninstallJournal(roots, manifest, mode, plan);
+  atomicJson(roots.journal, journal);
+  return resumeUninstall(roots, journal, mode, confirmation);
+}
+function lifecycleRoots() {
+  const dataHome = process.env.XDG_DATA_HOME && isAbsolute(process.env.XDG_DATA_HOME) ? process.env.XDG_DATA_HOME : join(homedir(), '.local', 'share');
+  const stateHome = process.env.XDG_STATE_HOME && isAbsolute(process.env.XDG_STATE_HOME) ? process.env.XDG_STATE_HOME : join(homedir(), '.local', 'state');
+  const data = join(dataHome, 'spectre');
+  const state = join(stateHome, 'spectre');
+  return { generations: join(data, 'generations'), manifest: join(state, 'lifecycle.json'), journal: join(state, 'lifecycle-journal.json') };
+}
+function launcherPath() {
+  return join(homedir(), '.local', 'bin', 'spectre');
+}
+
+function launcherContents(roots, nodePath) {
+  const quote = value => `'${value.replaceAll("'", "'\\''")}'`;
+  const program = [
+    "import fs from 'node:fs';",
+    "import path from 'node:path';",
+    "import { spawnSync } from 'node:child_process';",
+    "const [manifestPath, generationsRoot, ...args] = process.argv.slice(1);",
+    "try {",
+    "  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));",
+    "  const root = path.join(generationsRoot, manifest.generation);",
+    "  const marker = JSON.parse(fs.readFileSync(path.join(root, '.spectre-generation.json'), 'utf8'));",
+    "  if (manifest.name !== 'omp-spectre' || manifest.installRoot !== root || marker.name !== manifest.name || marker.generation !== manifest.generation || fs.realpathSync(root) !== root) throw new Error();",
+    "  const entry = path.join(root, 'bin', 'spectre.mjs');",
+    "  if (!fs.lstatSync(entry).isFile()) throw new Error();",
+    "  const result = spawnSync(process.execPath, [entry, ...args], { stdio: 'inherit' });",
+    "  process.exit(result.status ?? 1);",
+    "} catch { console.error('SPECTRE installation is unavailable; reinstall or run the installer from its source checkout.'); process.exit(2); }"
+  ].join(' ');
+  return `#!/bin/sh\n# SPECTRE-OWNED-CLI v1\nPATH=${quote(dirname(nodePath))}:$PATH\nexport PATH\nexec ${quote(nodePath)} --input-type=module -e ${quote(program)} ${quote(roots.manifest)} ${quote(roots.generations)} "$@"\n`;
+}
+
+function managedRuntimeRecord(roots, nodePath) {
+  const root = dirname(dirname(nodePath));
+  const runtimeParent = join(dirname(roots.generations), 'runtimes');
+  if (dirname(root) !== runtimeParent) return null;
+  if (nodePath !== join(root, 'bin', 'node')) fail('managed Node runtime path is invalid');
+  const info = statOrNull(root);
+  const markerPath = join(root, '.spectre-node-runtime');
+  const marker = statOrNull(markerPath);
+  if (!info?.isDirectory() || info.isSymbolicLink() || !marker?.isFile() || marker.isSymbolicLink()) fail('managed Node runtime ownership marker is missing or unsafe');
+  const bytes = readFileSync(markerPath);
+  const fields = new Set(bytes.toString('utf8').trim().split('\n'));
+  if (!fields.has('name=omp-spectre') || ![...fields].some(value => /^version=v\d+\.\d+\.\d+$/.test(value)) ||
+      ![...fields].some(value => value === 'architecture=x64' || value === 'architecture=arm64') ||
+      ![...fields].some(value => /^sha256=[a-f0-9]{64}$/.test(value))) fail('managed Node runtime ownership marker is invalid');
+  return { path: root, markerSha256: createHash('sha256').update(bytes).digest('hex') };
+}
+
+function validateManagedRuntime(roots, cli) {
+  if (!cli.runtime) return;
+  const expectedParent = join(dirname(roots.generations), 'runtimes');
+  const runtimePath = cli.runtime.path;
+  if (dirname(runtimePath) !== expectedParent || cli.nodePath !== join(runtimePath, 'bin', 'node') || !/^[a-f0-9]{64}$/.test(cli.runtime.markerSha256)) fail('SPECTRE managed runtime ownership record is invalid');
+  const info = statOrNull(runtimePath);
+  if (!info) return;
+  const markerPath = join(runtimePath, '.spectre-node-runtime');
+  const marker = statOrNull(markerPath);
+  if (!info.isDirectory() || info.isSymbolicLink() || !marker?.isFile() || marker.isSymbolicLink() ||
+      createHash('sha256').update(readFileSync(markerPath)).digest('hex') !== cli.runtime.markerSha256) fail('SPECTRE managed runtime marker changed; refusing mutation');
+}
+
+function launcherRecord(roots, previous) {
+  const file = launcherPath();
+  for (const directory of [dirname(dirname(file)), dirname(file)]) {
+    const info = statOrNull(directory);
+    if (!info) mkdirSync(directory, { mode: 0o700 });
+    else if (!info.isDirectory() || info.isSymbolicLink() || info.uid !== process.getuid?.()) fail(`refusing unsafe CLI directory: ${directory}`);
+  }
+  const nodePath = previous?.cli?.nodePath ?? process.execPath;
+  if (!isAbsolute(nodePath)) fail('SPECTRE CLI runtime path is invalid');
+  const content = launcherContents(roots, nodePath);
+  const current = statOrNull(file);
+  if (current) {
+    if (!current.isFile() || current.isSymbolicLink() || current.uid !== process.getuid?.()) fail(`refusing to replace unowned CLI path: ${file}`);
+    const digest = createHash('sha256').update(readFileSync(file)).digest('hex');
+    if (previous?.cli?.path !== file || previous.cli.sha256 !== digest) fail(`refusing to replace unowned CLI path: ${file}`);
+  }
+  const runtime = managedRuntimeRecord(roots, nodePath);
+  return { record: { path: file, sha256: createHash('sha256').update(content).digest('hex'), nodePath, runtime }, content };
+}
+
+function writeLauncher(launcher) {
+  const temporary = `${launcher.record.path}.${process.pid}.${randomUUID()}.tmp`;
+  writeFileSync(temporary, launcher.content, { flag: 'wx', mode: 0o700 });
+  renameSync(temporary, launcher.record.path);
+}
+
+function removeLauncher(record) {
+  if (!record) return;
+  const info = statOrNull(record.path);
+  if (!info) return;
+  if (!info.isFile() || info.isSymbolicLink() || createHash('sha256').update(readFileSync(record.path)).digest('hex') !== record.sha256) {
+    fail(`refusing to remove modified SPECTRE CLI path: ${record.path}`);
+  }
+  rmSync(record.path);
+}
+function verifyLauncher(record) {
+  const info = statOrNull(record.path);
+  if (!info?.isFile() || info.isSymbolicLink() || !(info.mode & 0o111) ||
+      createHash('sha256').update(readFileSync(record.path)).digest('hex') !== record.sha256) {
+    fail(`SPECTRE CLI launcher verification failed: ${record.path}`);
+  }
+}
+
+function verifyLifecycleRoots(roots) {
+  for (const path of [dirname(roots.generations), roots.generations, dirname(roots.manifest)]) {
+    const info = statOrNull(path);
+    if (info && (!info.isDirectory() || info.isSymbolicLink())) fail(`refusing unsafe SPECTRE lifecycle directory: ${path}`);
+  }
+  for (const path of [roots.manifest, roots.journal]) {
+    const info = statOrNull(path);
+    if (info && (!info.isFile() || info.isSymbolicLink())) fail(`refusing unsafe SPECTRE lifecycle file: ${path}`);
+  }
+}
+
+function atomicJson(path, value) {
+  mkdirSync(dirname(path), { recursive: true });
+  const temporary = `${path}.${process.pid}.${randomUUID()}.tmp`;
+  writeFileSync(temporary, `${JSON.stringify(value)}\n`, { flag: 'wx', mode: 0o600 });
+  const file = openSync(temporary, 'r');
+  try { fsyncSync(file); } finally { closeSync(file); }
+  renameSync(temporary, path);
+  const directory = openSync(dirname(path), 'r');
+  try { fsyncSync(directory); } finally { closeSync(directory); }
+}
+
+function readJson(path, label) {
+  try { return JSON.parse(readFileSync(path, 'utf8')); } catch { fail(`${label} is missing or invalid`); }
+}
+
+function readPackage(value) {
+  const source = absolutePath(value, '--source');
+  const info = statOrNull(source);
+  if (!info?.isDirectory() || info.isSymbolicLink()) fail('--source must be a regular package directory');
+  const packageFile = join(source, 'package.json');
+  const entryFile = join(source, 'bin', 'spectre.mjs');
+  if (!statOrNull(packageFile)?.isFile() || !statOrNull(entryFile)?.isFile()) fail('--source package must contain regular package.json and bin/spectre.mjs files');
+  const manifest = readJson(packageFile, 'source package manifest');
+  if (manifest.name !== PLUGIN_NAME || typeof manifest.version !== 'string' || !manifest.version) fail(`--source package must declare name ${PLUGIN_NAME} and a version`);
+  return { source: realpathSync(source), version: manifest.version };
+}
+
+function inventoryRows(inventory) {
+  if (!Array.isArray(inventory.npm) || inventory.npm.some(row => !row || typeof row !== 'object' || (row.name === PLUGIN_NAME && typeof row.path !== 'string'))) fail('OMP plugin inventory cannot verify SPECTRE registration');
+  return inventory.npm.filter(row => row.name === PLUGIN_NAME);
+}
+
+function registeredRoot(inventory) {
+  const rows = inventoryRows(inventory);
+  if (!rows.length) return null;
+  if (rows.length !== 1) fail('cannot verify unique SPECTRE OMP registration');
+  try { return realpathSync(rows[0].path); } catch { fail('SPECTRE OMP registration path is unavailable'); }
+}
+
+function validateOwnedManifest(roots, manifest) {
+  if (manifest.name !== PLUGIN_NAME || typeof manifest.generation !== 'string' || manifest.installRoot !== join(roots.generations, manifest.generation) ||
+      (manifest.integrationMode !== undefined && !['standalone', 'registered'].includes(manifest.integrationMode))) fail('SPECTRE lifecycle manifest is invalid; refusing mutation');
+  if (manifest.packageSha256 !== undefined && !/^[a-f0-9]{64}$/.test(manifest.packageSha256)) fail('SPECTRE package ownership record is invalid; refusing mutation');
+  if (manifest.browserSmoke !== undefined) {
+    const smoke = manifest.browserSmoke;
+    const validDate = smoke?.checkedAt === null || (typeof smoke?.checkedAt === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(smoke.checkedAt) && !Number.isNaN(Date.parse(smoke.checkedAt)) && new Date(smoke.checkedAt).toISOString() === smoke.checkedAt);
+    if (smoke?.schemaVersion !== 1 || smoke.source !== 'install_smoke' || !['verified', 'unavailable'].includes(smoke.status) || !validDate ||
+        (smoke.status === 'verified' ? smoke.checkedAt === null || smoke.browser !== 'chromium' || smoke.reason !== null : smoke.checkedAt !== null || smoke.browser !== null || smoke.reason !== 'playwright_dependency_missing')) fail('SPECTRE browser smoke receipt is invalid; refusing mutation');
+  }
+  if (manifest.selfTest !== undefined) {
+    const selfTest = manifest.selfTest;
+    const validDate = typeof selfTest?.checkedAt === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(selfTest.checkedAt) &&
+      !Number.isNaN(Date.parse(selfTest.checkedAt)) && new Date(selfTest.checkedAt).toISOString() === selfTest.checkedAt;
+    if (selfTest?.schemaVersion !== 1 || selfTest.status !== 'verified' || selfTest.source !== 'staged_selftest' ||
+        !validDate || !/^[0-9a-f-]{36}$/i.test(selfTest.runId ?? '') || selfTest.version !== manifest.version ||
+        selfTest.inferenceRequests !== 0 || !selfTest.levels || ['S0', 'S1'].some(key => selfTest.levels[key] !== 'passed') ||
+        ['S2', 'S3'].some(key => !['passed', 'failed', 'unsupported', 'not_run', 'blocked_by_host', 'inconclusive'].includes(selfTest.levels[key]))) {
+      fail('SPECTRE model-independent selftest receipt is invalid; refusing mutation');
+    }
+  }
+  try {
+    const marker = JSON.parse(readFileSync(join(manifest.installRoot, '.spectre-generation.json'), 'utf8'));
+    if (marker.name !== PLUGIN_NAME || marker.generation !== manifest.generation || realpathSync(manifest.installRoot) !== manifest.installRoot) throw new Error();
+  } catch { fail('SPECTRE install generation marker is invalid; refusing mutation'); }
+  if (manifest.cli) {
+    if (manifest.cli.path !== launcherPath() || !isAbsolute(manifest.cli.nodePath) || !/^[a-f0-9]{64}$/.test(manifest.cli.sha256)) fail('SPECTRE CLI ownership record is invalid; refusing mutation');
+    const cli = statOrNull(manifest.cli.path);
+    if (cli && (!cli.isFile() || cli.isSymbolicLink() || createHash('sha256').update(readFileSync(manifest.cli.path)).digest('hex') !== manifest.cli.sha256)) fail('SPECTRE CLI launcher was modified; refusing mutation');
+    validateManagedRuntime(roots, manifest.cli);
+  }
+  return manifest;
+}
+
+function integrationMode(manifest) {
+  return manifest.integrationMode ?? 'registered';
+}
+
+function journalOldMode(journal) {
+  return journal.oldIntegrationMode ?? (journal.oldRoot === null ? null : 'registered');
+}
+
+function journalNewMode(journal) {
+  return journal.newIntegrationMode ?? 'registered';
+}
+
+function currentInstall(roots, inventory) {
+  const manifest = statOrNull(roots.manifest) ? validateOwnedManifest(roots, readJson(roots.manifest, 'SPECTRE lifecycle manifest')) : null;
+  const root = inventory === null ? null : registeredRoot(inventory);
+  if (!manifest) {
+    if (root) fail('an unowned OMP registration named omp-spectre already exists');
+    return null;
+  }
+  if (integrationMode(manifest) === 'registered' ? root !== manifest.installRoot : root !== null) fail('OMP registration does not match the owned SPECTRE generation; refusing mutation');
+  return manifest;
+}
+
+export function inspectLifecycle() {
+  const roots = lifecycleRoots();
+  try {
+    verifyLifecycleRoots(roots);
+    const manifestExists = Boolean(statOrNull(roots.manifest));
+    const journalExists = Boolean(statOrNull(roots.journal));
+    const inventoryResult = spawnSync('omp', ['plugin', 'list', '--json', '--scope', 'user'], { encoding: 'utf8', timeout: 2_000, maxBuffer: 1024 * 1024 });
+    const ompMissing = inventoryResult.error?.code === 'ENOENT';
+    const ompAvailable = !inventoryResult.error && inventoryResult.status === 0;
+    if (!ompAvailable && !ompMissing) return { state: 'recovery_required' };
+    let inventory = null;
+    if (ompAvailable) {
+      try { inventory = JSON.parse(inventoryResult.stdout); } catch { return { state: 'recovery_required' }; }
+      if (!inventory || !Array.isArray(inventory.npm) || !Array.isArray(inventory.marketplace)) return { state: 'recovery_required' };
+    }
+    const manifest = manifestExists ? validateOwnedManifest(roots, readJson(roots.manifest, 'SPECTRE lifecycle manifest')) : null;
+    const registration = inventory ? registeredRoot(inventory) : null;
+    if (journalExists) {
+      const journal = readJson(roots.journal, 'SPECTRE lifecycle journal');
+      if (journal.name !== PLUGIN_NAME || typeof journal.newRoot !== 'string' || !(journal.oldRoot === null || typeof journal.oldRoot === 'string') ||
+          !(journal.newIntegrationMode === undefined || ['standalone', 'registered'].includes(journal.newIntegrationMode)) ||
+          !(journal.oldIntegrationMode === undefined || journal.oldIntegrationMode === null || ['standalone', 'registered'].includes(journal.oldIntegrationMode))) throw new Error();
+      for (const path of [journal.oldRoot, journal.newRoot]) {
+        if (path === null) continue;
+        const generation = path.split('/').at(-1);
+        if (!generation || path !== join(roots.generations, generation)) throw new Error();
+        if (!statOrNull(path)) {
+          if (path === journal.oldRoot) throw new Error();
+          continue;
+        }
+        const marker = JSON.parse(readFileSync(join(path, '.spectre-generation.json'), 'utf8'));
+        if (marker.name !== PLUGIN_NAME || marker.generation !== generation || realpathSync(path) !== path) throw new Error();
+      }
+      const oldCommitted = journal.oldRoot === null
+        ? !manifestExists && registration === null
+        : manifest?.installRoot === journal.oldRoot && integrationMode(manifest) === journalOldMode(journal) &&
+          (journalOldMode(journal) === 'registered' ? registration === journal.oldRoot : registration === null);
+      return { state: oldCommitted && (ompAvailable || journalOldMode(journal) === 'standalone' || journalOldMode(journal) === null) ? 'rolled_back' : 'recovery_required' };
+    }
+    if (!manifest) return { state: registration ? 'recovery_required' : 'not_installed' };
+    if (manifest.cli && !statOrNull(manifest.cli.path)) return { state: 'recovery_required' };
+    if (integrationMode(manifest) === 'standalone') return registration ? { state: 'recovery_required' } : { state: 'standalone' };
+    if (!ompAvailable) return { state: 'recovery_required' };
+    if (!registration) return { state: 'disabled' };
+    return { state: currentInstall(roots, inventory) ? 'enabled' : 'not_installed' };
+  } catch {
+    return { state: 'recovery_required' };
+  }
+}
+export function summarizeLifecycle(state) {
+  const status = {
+    enabled: 'verified',
+    standalone: 'verified',
+    disabled: 'deferred',
+    not_installed: 'unavailable',
+    rolled_back: 'rolled_back',
+    recovery_required: 'degraded',
+  }[state.state] ?? 'unverified';
+  return {
+    state: state.state,
+    status,
+    next_step: state.state === 'disabled'
+      ? 'Enable the SPECTRE OMP plugin.'
+      : state.state === 'recovery_required'
+        ? 'Review lifecycle diagnostics.'
+        : null,
+  };
+}
+function projectSelfTestReceipt(manifest) {
+  const receipt = manifest?.selfTest;
+  if (!receipt) return {
+    status: manifest ? 'unverified' : 'unavailable',
+    checked_at: null,
+    run_id: null,
+    version: manifest?.version ?? null,
+    levels: null,
+    reason: manifest ? 'staged model-independent selftest receipt is missing' : 'no owned installation',
+  };
+  return {
+    status: 'verified',
+    checked_at: receipt.checkedAt,
+    run_id: receipt.runId,
+    version: receipt.version,
+    levels: receipt.levels,
+    reason: null,
+  };
+}
+
+export function inspectSelfTestStatus() {
+  const roots = lifecycleRoots();
+  if (!statOrNull(roots.manifest)) return projectSelfTestReceipt(null);
+  try { return projectSelfTestReceipt(validateOwnedManifest(roots, readJson(roots.manifest, 'SPECTRE lifecycle manifest'))); }
+  catch { return { status: 'failed', checked_at: null, run_id: null, version: null, levels: null, reason: 'lifecycle receipt could not be verified' }; }
+}
+
+export async function inspectLifecycleDashboard() {
+  const roots = lifecycleRoots();
+  const state = inspectLifecycle();
+  const history = exportLifecycleDiagnostics(dirname(roots.manifest));
+  let manifest = null;
+  try {
+    if (statOrNull(roots.manifest)) manifest = validateOwnedManifest(roots, readJson(roots.manifest, 'SPECTRE lifecycle manifest'));
+  } catch {}
+  const inventoryResult = spawnSync('omp', ['plugin', 'list', '--json', '--scope', 'user'], { encoding: 'utf8', timeout: 2_000, maxBuffer: 1024 * 1024 });
+  const ompStatus = inventoryResult.error?.code === 'ENOENT' ? 'unavailable' : inventoryResult.error || inventoryResult.status !== 0 ? 'failed' : 'verified';
+  let registrationStatus = ompStatus;
+  let registeredPath = null;
+  if (ompStatus === 'verified') {
+    try {
+      const inventory = JSON.parse(inventoryResult.stdout);
+      registeredPath = registeredRoot(inventory);
+      registrationStatus = integrationMode(manifest ?? {}) === 'standalone' ? (registeredPath === null ? 'verified' : 'failed') : registeredPath === (manifest?.installRoot ?? null) ? 'verified' : 'failed';
+    } catch { registrationStatus = 'failed'; }
+  }
+  const nodePath = manifest?.cli?.nodePath;
+  const runtimeCheck = nodePath && statOrNull(nodePath)?.isFile()
+    ? spawnSync(nodePath, ['--version'], { encoding: 'utf8', timeout: 2_000 })
+    : null;
+  const serviceStatus = await inspectServiceInstances().then(activity => ({
+    status: activity.unfenced.length ? 'unverified' : 'verified',
+    owned: activity.instances.map(({ pid, serviceName, dataPath, generation }) => ({ pid, service: serviceName, data_path: dataPath, generation })),
+    unfenced: activity.unfenced.map(({ pid, serviceName, reason }) => ({ pid, service: serviceName, ownership: 'unverified', reason })),
+  })).catch(() => ({ status: 'failed', owned: [], unfenced: [] }));
+  const journal = statOrNull(roots.journal) ? readJson(roots.journal, 'SPECTRE lifecycle journal') : null;
+  const lastOperation = history.records.at(-1) ?? null;
+  const modelIndependentSelfTest = projectSelfTestReceipt(manifest);
+  const retained = retainedResources(roots);
+  return {
+    schema_version: '1.0',
+    model_independent_selftest: modelIndependentSelfTest,
+    installation: {
+      status: manifest ? (state.state === 'enabled' || state.state === 'standalone' ? 'verified' : state.state === 'disabled' ? 'deferred' : 'failed') : state.state === 'not_installed' ? 'unavailable' : 'failed',
+      integration_mode: manifest ? integrationMode(manifest) : null,
+      version: manifest?.version ?? null,
+      path: manifest?.installRoot ?? null,
+    },
+    omp: { registration_status: registrationStatus, registered_path: registrationStatus === 'verified' ? registeredPath : null },
+    dependencies: {
+      node: { status: runtimeCheck && !runtimeCheck.error && runtimeCheck.status === 0 ? 'verified' : nodePath ? 'failed' : 'unavailable', path: nodePath ?? null, version: runtimeCheck?.stdout?.trim() || null },
+      browser: {
+        status: manifest ? 'unverified' : 'unavailable',
+        reason: manifest ? 'current browser runtime has not been probed' : 'no owned installation',
+        install_smoke: manifest?.browserSmoke ? {
+          status: manifest.browserSmoke.status,
+          checked_at: manifest.browserSmoke.checkedAt,
+          browser: manifest.browserSmoke.browser,
+          reason: manifest.browserSmoke.reason,
+        } : { status: 'unverified', checked_at: null, browser: null, reason: 'historical smoke evidence is not recorded' },
+      },
+    },
+    pending: {
+      upgrade: { status: 'unavailable', reason: 'no authenticated release manifest is available' },
+      migration: journal ? { status: 'deferred', operation: journal.operation ?? 'unknown' } : { status: 'verified', operation: 'none' },
+    },
+    services: serviceStatus,
+    retained_resources: retained,
+    last_operation: lastOperation,
+    diagnostics: { ...history, model_independent_selftest: modelIndependentSelfTest },
+    warnings: [serviceStatus.status === 'unverified' ? 'unfenced SPECTRE service process requires operator review' : null, history.status === 'failed' ? history.reason : null].filter(Boolean),
+    blockers: [state.state === 'recovery_required' ? 'lifecycle recovery is required' : null, registrationStatus === 'unavailable' ? 'OMP is not available in this process' : null].filter(Boolean),
+  };
+}
+
+
+
+function changeRegistration(expected, replacement) {
+  if (registeredRoot(ompInventory()) !== expected) fail('OMP registration changed during lifecycle operation; refusing mutation');
+  if (expected) {
+    const removed = spawnSync('omp', ['plugin', 'uninstall', PLUGIN_NAME, '--scope', 'user'], { encoding: 'utf8' });
+    if (removed.error || removed.status !== 0) fail(`OMP plugin removal failed${removed.stderr ? `: ${removed.stderr.trim()}` : ''}`);
+    if (registeredRoot(ompInventory()) !== null) fail('OMP still reports SPECTRE registered after removal');
+  }
+  if (replacement) {
+    const added = spawnSync('omp', ['plugin', 'install', replacement, '--scope', 'user'], { encoding: 'utf8' });
+    if (added.error || added.status !== 0) fail(`OMP plugin install failed${added.stderr ? `: ${added.stderr.trim()}` : ''}`);
+    if (registeredRoot(ompInventory()) !== replacement) fail('OMP registration did not resolve to the staged SPECTRE generation');
+  }
+}
+
+function rollbackLifecycle(roots, journal) {
+  if (journal.stateMigration) recoverStateMigration(journal.stateMigration, false);
+  const inventory = ompInventory({ allowMissing: true });
+  const oldMode = journalOldMode(journal);
+  const newMode = journalNewMode(journal);
+  if (inventory === null && [oldMode, newMode].includes('registered')) fail('OMP is unavailable; refusing recovery of a registered lifecycle transaction');
+  const actual = inventory === null ? null : registeredRoot(inventory);
+  const expectedOld = oldMode === 'registered' ? journal.oldRoot : null;
+  const expectedNew = newMode === 'registered' ? journal.newRoot : null;
+  if (actual !== expectedOld && actual !== expectedNew && actual !== null) fail('OMP registration changed outside lifecycle transaction; refusing rollback');
+  if (actual === expectedNew && expectedNew !== expectedOld) changeRegistration(expectedNew, expectedOld);
+  else if (actual === null && expectedOld !== null && expectedOld !== expectedNew) changeRegistration(null, expectedOld);
+  if (journal.newRoot !== journal.oldRoot && journal.newRoot && statOrNull(journal.newRoot)) rmSync(journal.newRoot, { recursive: true, force: true });
+  if (journal.stateMigration) cleanupStateMigration(journal.stateMigration);
+  rmSync(roots.journal, { force: true });
+}
+
+function recoverLegacyMigration(roots, journal) {
+  const backupRoot = join(dirname(roots.manifest), 'legacy-backups');
+  if (journal.name !== PLUGIN_NAME || journal.operation !== 'legacy-migration' || journal.legacyName !== LEGACY_PLUGIN_NAME ||
+      typeof journal.legacyPath !== 'string' || !isAbsolute(journal.legacyPath) ||
+      typeof journal.backup !== 'string' || dirname(journal.backup) !== backupRoot || journal.backup !== resolve(journal.backup) ||
+      !/^[a-f0-9]{64}$/.test(journal.backupDigest) ||
+      typeof journal.newRoot !== 'string' || journal.newRoot !== join(roots.generations, basename(journal.newRoot)) ||
+      (journal.launcher !== undefined && (!journal.launcher || journal.launcher.path !== launcherPath() ||
+        !/^[a-f0-9]{64}$/.test(journal.launcher.sha256) || typeof journal.launcher.nodePath !== 'string' ||
+        !isAbsolute(journal.launcher.nodePath)))) fail('legacy migration journal is invalid; refusing recovery');
+  const backupInfo = statOrNull(journal.backup);
+  if (!backupInfo?.isDirectory() || backupInfo.isSymbolicLink() || realpathSync(journal.backup) !== journal.backup || legacyTreeDigest(journal.backup) !== journal.backupDigest) fail('legacy migration backup is missing or changed; refusing recovery');
+  assertNoActiveOmpSessions();
+  const inventory = ompInventory();
+  const legacy = pluginPath(inventory, LEGACY_PLUGIN_NAME);
+  const current = registeredRoot(inventory);
+  if ((legacy && legacy !== journal.legacyPath) || (current && current !== journal.newRoot)) fail('OMP inventory changed outside legacy migration; refusing recovery');
+  const manifest = statOrNull(roots.manifest) ? readJson(roots.manifest, 'SPECTRE lifecycle manifest') : null;
+  if (manifest?.installRoot === journal.newRoot && current === journal.newRoot && !legacy) {
+    const launcher = launcherRecord(roots, manifest);
+    if (launcher.record.path !== manifest.cli?.path || launcher.record.sha256 !== manifest.cli?.sha256 ||
+        (journal.launcher && (journal.launcher.path !== launcher.record.path || journal.launcher.sha256 !== launcher.record.sha256))) fail('committed legacy migration launcher record is invalid');
+    if (!statOrNull(launcher.record.path)) writeLauncher(launcher);
+    verifyLauncher(launcher.record);
+    rmSync(roots.journal, { force: true });
+    return;
+  }
+  if (current === journal.newRoot) changeRegistration(journal.newRoot, null);
+  if (!statOrNull(journal.legacyPath)) {
+    mkdirSync(dirname(journal.legacyPath), { recursive: true });
+    cpSync(journal.backup, journal.legacyPath, { recursive: true, errorOnExist: true, force: false });
+  }
+  if (legacyTreeDigest(journal.legacyPath) !== journal.backupDigest) fail('legacy install changed during recovery; refusing registration');
+  if (!pluginPath(ompInventory(), LEGACY_PLUGIN_NAME)) setPluginRegistration(LEGACY_PLUGIN_NAME, journal.legacyPath, true);
+  if (registeredRoot(ompInventory())) fail('SPECTRE registration remains after legacy migration rollback');
+  if (journal.launcher) removeLauncher(journal.launcher);
+  if (statOrNull(journal.newRoot)) rmSync(journal.newRoot, { recursive: true, force: true });
+  rmSync(roots.journal, { force: true });
+}
+
+function recoverLifecycle(roots) {
+  if (!statOrNull(roots.journal)) return;
+  const journal = readJson(roots.journal, 'SPECTRE lifecycle journal');
+  if (journal.operation === 'legacy-migration') {
+    recoverLegacyMigration(roots, journal);
+    return;
+  }
+  if (journal.name !== PLUGIN_NAME || typeof journal.newRoot !== 'string' || !(journal.oldRoot === null || typeof journal.oldRoot === 'string') ||
+      !(journal.newIntegrationMode === undefined || ['standalone', 'registered'].includes(journal.newIntegrationMode)) ||
+      !(journal.oldIntegrationMode === undefined || journal.oldIntegrationMode === null || ['standalone', 'registered'].includes(journal.oldIntegrationMode))) fail('SPECTRE lifecycle journal is invalid');
+  if (journal.stateMigration) {
+    if (journal.stateMigration.database !== dataPath(null) || journal.stateMigration.operationId !== journal.stateMigration.transactionId || !Number.isSafeInteger(journal.stateMigration.sourceVersion) || !Number.isSafeInteger(journal.stateMigration.targetVersion) || journal.stateMigration.targetVersion <= journal.stateMigration.sourceVersion || !['prepared', 'state-swapped'].includes(journal.stateMigration.phase)) fail('SPECTRE state migration journal is invalid');
+    holdStateMigrationLock(journal.stateMigration.database);
+  }
+  for (const path of [journal.oldRoot, journal.newRoot]) {
+    if (path === null) continue;
+    const generation = path.split('/').at(-1);
+    if (!generation || path !== join(roots.generations, generation)) fail('SPECTRE lifecycle journal path is invalid');
+    if (!statOrNull(path)) {
+      if (path === journal.oldRoot) fail('SPECTRE previous generation is missing; refusing recovery');
+      continue;
+    }
+    try {
+      const marker = JSON.parse(readFileSync(join(path, '.spectre-generation.json'), 'utf8'));
+      if (marker.name !== PLUGIN_NAME || marker.generation !== generation || realpathSync(path) !== path) throw new Error();
+    } catch { fail('SPECTRE lifecycle journal generation marker is invalid'); }
+  }
+  const manifest = statOrNull(roots.manifest) ? readJson(roots.manifest, 'SPECTRE lifecycle manifest') : null;
+  const committed = manifest?.installRoot === journal.newRoot && integrationMode(manifest) === journalNewMode(journal) &&
+    (!journal.stateMigration || manifest.stateMigration?.transactionId === journal.stateMigration.transactionId && manifest.stateMigration?.schemaVersion === journal.stateMigration.targetVersion && manifest.stateMigration?.digest === journal.stateMigration.stagedIdentity.sha256);
+  if (committed) {
+    const inventory = ompInventory({ allowMissing: true });
+    if (inventory === null ? journalNewMode(journal) !== 'standalone' : (journalNewMode(journal) === 'registered' ? registeredRoot(inventory) !== journal.newRoot : registeredRoot(inventory) !== null)) fail('committed SPECTRE generation does not match OMP inventory');
+    if (journal.stateMigration) {
+      recoverStateMigration(journal.stateMigration, true);
+      cleanupStateMigration(journal.stateMigration);
+    }
+    rmSync(roots.journal, { force: true });
+    return;
+  }
+  rollbackLifecycle(roots, journal);
+}
+function packPackage(source, version, packDirectory) {
+  mkdirSync(packDirectory);
+  const sourceLock = join(source, 'package-lock.json');
+  const lockInfo = statOrNull(sourceLock);
+  if (!lockInfo?.isFile() || lockInfo.isSymbolicLink()) throw new Error('SPECTRE source package must include a regular package-lock.json');
+  const lock = readJson(sourceLock, 'SPECTRE source package lockfile');
+  if (lock.name !== PLUGIN_NAME || lock.version !== version || lock.packages?.['']?.name !== PLUGIN_NAME || lock.packages[''].version !== version) throw new Error('SPECTRE package lockfile identity does not match package.json');
+  const packed = spawnSync('npm', ['pack', '--json', '--ignore-scripts', '--pack-destination', packDirectory, source], {
+    cwd: source, encoding: 'utf8', timeout: 120_000, maxBuffer: 4 * 1024 * 1024
+  });
+  if (packed.error || packed.status !== 0) throw new Error(`npm pack failed${packed.stderr ? `: ${packed.stderr.trim()}` : ''}`, { cause: packed.error });
+  let metadata;
+  try {
+    const result = JSON.parse(packed.stdout);
+    if (!Array.isArray(result) || result.length !== 1 || result[0].name !== PLUGIN_NAME || typeof result[0].filename !== 'string') throw new Error();
+    metadata = result[0];
+  } catch {
+    throw new Error('npm pack returned invalid SPECTRE package metadata');
+  }
+  if (metadata.version !== version || metadata.filename !== basename(metadata.filename)) throw new Error('npm pack returned unexpected SPECTRE package identity');
+  const archive = join(packDirectory, metadata.filename);
+  if (!statOrNull(archive)?.isFile() || dirname(realpathSync(archive)) !== realpathSync(packDirectory)) throw new Error('npm pack archive is missing or outside its staging directory');
+  return { archive, lock: readFileSync(sourceLock), sha256: createHash('sha256').update(readFileSync(archive)).digest('hex') };
+}
+
+function parseStagedSelfTest(stdout, status, expectedVersion) {
+  let report;
+  try { report = JSON.parse(stdout); } catch {}
+  const statuses = new Set(['passed', 'failed', 'unsupported', 'not_run', 'blocked_by_host', 'inconclusive']);
+  const validDate = value => typeof value === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value) && !Number.isNaN(Date.parse(value)) && new Date(value).toISOString() === value;
+  const validLevel = value => value && statuses.has(value.status) && Array.isArray(value.checks);
+  if (!report || report.schema_version !== '1.0' || report.operation !== 'selftest' || report.product !== 'SPECTRE' ||
+      report.version !== expectedVersion || !/^[0-9a-f-]{36}$/i.test(report.run_id ?? '') ||
+      !validDate(report.started_at) || !validDate(report.completed_at) || report.truncated !== false ||
+      report.inference_requests !== 0 || !Array.isArray(report.artifacts) ||
+      !['S0', 'S1', 'S2', 'S3'].every(key => validLevel(report.levels?.[key]))) {
+    throw new Error('SPECTRE staged selftest returned an invalid or incomplete report');
+  }
+  const required = ['S0', 'S1'].map(key => report.levels[key]);
+  if (status !== 0 || required.some(level => level.status !== 'passed' || level.reason !== null || level.checks.length === 0 ||
+      level.checks.some(item => item?.status !== 'passed'))) {
+    throw new Error(`SPECTRE staged selftest did not pass required S0/S1 checks (run_id=${report.run_id})`);
+  }
+  return {
+    schemaVersion: 1,
+    status: 'verified',
+    source: 'staged_selftest',
+    checkedAt: report.completed_at,
+    runId: report.run_id,
+    version: report.version,
+    levels: Object.fromEntries(['S0', 'S1', 'S2', 'S3'].map(key => [key, report.levels[key].status])),
+    inferenceRequests: 0,
+  };
+}
+
+function stagePackage(artifact, destination, expectedVersion) {
+  mkdirSync(destination);
+  const extracted = spawnSync('tar', ['-xzf', artifact.archive, '-C', destination, '--strip-components=1', '--no-same-owner', '--no-same-permissions'], {
+    encoding: 'utf8', timeout: 60_000, maxBuffer: 1024 * 1024
+  });
+  if (extracted.error || extracted.status !== 0) throw new Error(`SPECTRE package extraction failed${extracted.stderr ? `: ${extracted.stderr.trim()}` : ''}`, { cause: extracted.error });
+  const manifest = JSON.parse(readFileSync(join(destination, 'package.json'), 'utf8'));
+  if (!manifest.dependencies?.playwright) throw new Error('SPECTRE staged package is missing its required Playwright dependency');
+  writeFileSync(join(destination, 'package-lock.json'), artifact.lock, { flag: 'wx' });
+  const installed = spawnSync('npm', ['ci', '--omit=dev', '--ignore-scripts'], {
+    cwd: destination, encoding: 'utf8', timeout: 300_000, maxBuffer: 4 * 1024 * 1024
+  });
+  if (installed.error || installed.status !== 0) throw new Error(`SPECTRE browser dependency installation failed${installed.stderr ? `: ${installed.stderr.trim()}` : ''}`, { cause: installed.error });
+  const browser = spawnSync(process.execPath, [join(destination, 'node_modules', 'playwright', 'cli.js'), 'install', 'chromium'], {
+    cwd: destination, encoding: 'utf8', timeout: 300_000, maxBuffer: 4 * 1024 * 1024
+  });
+  if (browser.error || browser.status !== 0) throw new Error(`SPECTRE Chromium installation failed${browser.stderr ? `: ${browser.stderr.trim()}` : ''}`, { cause: browser.error });
+  const selftest = spawnSync(process.execPath, [join(destination, 'bin', 'spectre.mjs'), 'selftest', '--json'], {
+    cwd: destination, encoding: 'utf8', timeout: 300_000, maxBuffer: 4 * 1024 * 1024
+  });
+  if (selftest.error) throw new Error(`SPECTRE staged selftest could not start (${selftest.error.code ?? 'spawn_failed'})`, { cause: selftest.error });
+  const selfTest = parseStagedSelfTest(selftest.stdout, selftest.status, expectedVersion);
+  return {
+    browserSmoke: { schemaVersion: 1, status: 'verified', source: 'install_smoke', checkedAt: selfTest.checkedAt, browser: 'chromium', reason: null },
+    selfTest,
+  };
+}
+
+function hasActiveLabWorkflow(dataPath) {
+  if (!statOrNull(dataPath)?.isFile()) return false;
+  let database;
+  try {
+    database = new DatabaseSync(dataPath, { readOnly: true, timeout: 1000 });
+    return Boolean(database.prepare("SELECT 1 FROM records WHERE kind = 'lab_workflow' AND json_extract(payload, '$.state') IN ('planning', 'candidate_work', 'reviewer_review', 'integrator_acceptance') LIMIT 1").get());
+  } catch {
+    return false;
+  } finally {
+    database?.close();
+  }
+}
+
+function activateLegacyMigration(roots, legacy, installRoot, generation, packageInfo, packageSha256, launcher, authorizeLegacyPath, browserSmoke, selfTest) {
+  if (!authorizeLegacyPath) fail(`legacy install found at ${legacy.path}; preserve it or pass --authorize-legacy-path ${legacy.path} to migrate this exact registration`);
+  let authorized;
+  try { authorized = realpathSync(absolutePath(authorizeLegacyPath, '--authorize-legacy-path')); } catch { fail('--authorize-legacy-path must identify an existing directory'); }
+  if (authorized !== legacy.path) fail(`legacy path mismatch; discovered ${legacy.path}`);
+  const inventory = ompInventory();
+  const marketplace = inventory.marketplace.filter(row => row?.name === LEGACY_PLUGIN_NAME || row?.id?.split('@')[0] === LEGACY_PLUGIN_NAME);
+  if (marketplace.length) fail('legacy marketplace registration found; refusing migration');
+  if (pluginPath(inventory, LEGACY_PLUGIN_NAME) !== legacy.path || registeredRoot(inventory)) fail('OMP inventory changed before legacy migration');
+  assertNoActiveOmpSessions();
+  const { backup, backupDigest } = installLegacyBackup(roots, legacy);
+  const journal = {
+    name: PLUGIN_NAME, operation: 'legacy-migration', legacyName: LEGACY_PLUGIN_NAME,
+    legacyPath: legacy.path, legacyRawPath: legacy.rawPath, backup, backupDigest, newRoot: installRoot, launcher: launcher.record
+  };
+  atomicJson(roots.journal, journal);
+  try {
+    assertNoActiveOmpSessions();
+    const beforeRemoval = ompInventory();
+    if (pluginPath(beforeRemoval, LEGACY_PLUGIN_NAME) !== legacy.path || registeredRoot(beforeRemoval)) fail('OMP inventory changed during legacy migration');
+    setPluginRegistration(LEGACY_PLUGIN_NAME, legacy.path, false);
+    if (process.env.SPECTRE_TEST_CRASH_AFTER_LEGACY_UNREGISTER === '1') process.exit(86);
+    assertNoActiveOmpSessions();
+    if (pluginPath(ompInventory(), LEGACY_PLUGIN_NAME)) fail('legacy OMP registration remains after removal');
+    changeRegistration(null, installRoot);
+    writeLauncher(launcher);
+    verifyLauncher(launcher.record);
+    if (process.env.SPECTRE_TEST_FAIL_BEFORE_MANIFEST_COMMIT === '1') throw new Error('activation failed before lifecycle manifest commit by test request');
+    const generations = [installRoot];
+    atomicJson(roots.manifest, { name: PLUGIN_NAME, integrationMode: 'registered', generation, installRoot, generations, version: packageInfo.version, packageSha256, cli: launcher.record, browserSmoke, selfTest });
+    return { installed: true, updated: false, migrated: true, backup, generation, installRoot, version: packageInfo.version };
+  } catch (error) {
+    recoverLegacyMigration(roots, journal);
+    throw error;
+  }
+}
+async function lifecycleInstall(sourceValue, updating, authorizeLegacyPath = null) {
+  const packageInfo = readPackage(sourceValue);
+  const roots = lifecycleRoots();
+  verifyLifecycleRoots(roots);
+  if (statOrNull(roots.journal)) {
+    await withServiceUpdateGate(async () => {
+      const activity = await inspectServiceInstances();
+      if (activity.unfenced.length) fail('update deferred: an unfenced SPECTRE service process is running');
+      if (activity.instances.some(instance => hasActiveLabWorkflow(instance.dataPath))) fail('update deferred: a Live Lab workflow is active');
+      if (activity.instances.length) fail('update deferred: a SPECTRE service is running');
+      recoverLifecycle(roots);
+    });
+  }
+  const inventory = ompInventory({ allowMissing: true });
+  const previous = currentInstall(roots, inventory);
+  const targetIntegrationMode = inventory === null ? 'standalone' : 'registered';
+  const pendingLegacy = inventory && !updating && !previous ? legacyRegistration(inventory) : null;
+  if (pendingLegacy && !authorizeLegacyPath) fail(`legacy install found at ${pendingLegacy.path}; preserve it or pass --authorize-legacy-path ${pendingLegacy.path} to migrate this exact registration`);
+  if (pendingLegacy) {
+    let authorized;
+    try { authorized = realpathSync(absolutePath(authorizeLegacyPath, '--authorize-legacy-path')); } catch { fail('--authorize-legacy-path must identify an existing directory'); }
+    if (authorized !== pendingLegacy.path) fail(`legacy path mismatch; discovered ${pendingLegacy.path}`);
+    assertNoActiveOmpSessions();
+  }
+  const launcher = launcherRecord(roots, previous);
+  if (updating && !previous) fail('cannot update SPECTRE because no owned installation exists');
+  if (!updating && previous && previous.version !== packageInfo.version) fail('SPECTRE is already installed; use update --source');
+  const source = packageInfo.source;
+  const generationsRoot = resolve(roots.generations);
+  if (source === generationsRoot || source.startsWith(`${generationsRoot}/`) || generationsRoot.startsWith(`${source}/`)) fail('--source must not overlap the SPECTRE install root');
+  mkdirSync(roots.generations, { recursive: true });
+  mkdirSync(dirname(roots.manifest), { recursive: true });
+  const generation = `${Date.now()}-${randomUUID()}`;
+  const temporary = join(roots.generations, `.stage-${generation}`);
+  const packDirectory = join(roots.generations, `.pack-${generation}`);
+  const installRoot = join(roots.generations, generation);
+  let artifact;
+  let browserSmoke;
+  let selfTest;
+  try {
+    artifact = packPackage(source, packageInfo.version, packDirectory);
+    if (previous?.integrationMode === targetIntegrationMode && previous?.version === packageInfo.version && previous.packageSha256 === artifact.sha256) {
+      if (!statOrNull(launcher.record.path)) writeLauncher(launcher);
+      verifyLauncher(launcher.record);
+      atomicJson(roots.manifest, { ...previous, integrationMode: targetIntegrationMode, packageSha256: artifact.sha256, cli: launcher.record });
+      return { installed: true, updated: false, generation: previous.generation, installRoot: previous.installRoot, version: previous.version };
+    }
+    if (!updating && previous && !(integrationMode(previous) === 'standalone' && targetIntegrationMode === 'registered' && previous.version === packageInfo.version && previous.packageSha256 === artifact.sha256)) fail('SPECTRE is already installed; use update --source');
+    ({ browserSmoke, selfTest } = stagePackage(artifact, temporary, packageInfo.version));
+    writeFileSync(join(temporary, '.spectre-generation.json'), `${JSON.stringify({ name: PLUGIN_NAME, generation, version: packageInfo.version })}\n`, { flag: 'wx', mode: 0o444 });
+    renameSync(temporary, installRoot);
+  } catch (error) {
+    rmSync(temporary, { recursive: true, force: true });
+    throw error;
+  } finally {
+    rmSync(packDirectory, { recursive: true, force: true });
+  }
+  const health = spawnSync(process.execPath, [join(installRoot, 'bin', 'spectre.mjs'), 'version'], { encoding: 'utf8' });
+  if (health.error || health.status !== 0) {
+    rmSync(installRoot, { recursive: true, force: true });
+    fail('staged SPECTRE package failed its health check');
+  }
+  if (!updating) {
+    const legacy = inventory && legacyRegistration(inventory);
+    if (legacy) return activateLegacyMigration(roots, legacy, installRoot, generation, packageInfo, artifact.sha256, launcher, authorizeLegacyPath, browserSmoke, selfTest);
+  }
+  try {
+    const activate = async () => {
+      const stateDatabase = dataPath(null);
+      const stateMigration = updating
+        ? await prepareStateMigration(installRoot, stateDatabase, join(dirname(stateDatabase), `.spectre-migration-${randomUUID()}`))
+        : null;
+      const journal = {
+        name: PLUGIN_NAME,
+        oldRoot: previous?.installRoot ?? null,
+        newRoot: installRoot,
+        oldIntegrationMode: previous ? integrationMode(previous) : null,
+        newIntegrationMode: targetIntegrationMode,
+        ...(stateMigration ? { stateMigration } : {})
+      };
+      try { atomicJson(roots.journal, journal); }
+      catch (error) { if (stateMigration) cleanupStateMigration(stateMigration); throw error; }
+      let launcherWritten = false;
+      try {
+        if (stateMigration) {
+          swapStateMigration(stateMigration);
+          stateMigration.phase = 'state-swapped';
+          atomicJson(roots.journal, journal);
+          if (process.env.SPECTRE_TEST_CRASH_AFTER_STATE_SWAP === '1') process.exit(86);
+        }
+        if (targetIntegrationMode === 'registered') changeRegistration(previous && integrationMode(previous) === 'registered' ? previous.installRoot : null, installRoot);
+        if (process.env.SPECTRE_TEST_FAIL_ACTIVATION === '1') throw new Error('activation failed by test request');
+        if (stateMigration && process.env.SPECTRE_TEST_FAIL_BEFORE_MANIFEST_COMMIT === '1') throw new Error('activation failed before lifecycle manifest commit by test request');
+        const currentLauncher = statOrNull(launcher.record.path);
+        if (!currentLauncher || createHash('sha256').update(readFileSync(launcher.record.path)).digest('hex') !== launcher.record.sha256) {
+          writeLauncher(launcher);
+          launcherWritten = true;
+        }
+        verifyLauncher(launcher.record);
+        if (targetIntegrationMode === 'standalone' && ompInventory({ allowMissing: true }) !== null) fail('OMP became available during standalone activation; refusing to commit an unregistered installation');
+        const generations = [...new Set([...(previous?.generations ?? (previous ? [previous.installRoot] : [])), installRoot])];
+        atomicJson(roots.manifest, { name: PLUGIN_NAME, integrationMode: targetIntegrationMode, generation, installRoot, generations, version: packageInfo.version, packageSha256: artifact.sha256, cli: launcher.record, browserSmoke, selfTest, ...(stateMigration ? { stateMigration: { transactionId: stateMigration.transactionId, schemaVersion: stateMigration.targetVersion, digest: stateMigration.stagedIdentity.sha256 } } : {}) });
+        if (stateMigration) {
+          recoverStateMigration(stateMigration, true);
+          cleanupStateMigration(stateMigration);
+        }
+        rmSync(roots.journal, { force: true });
+        return { installed: true, updated: Boolean(previous), generation, installRoot, version: packageInfo.version };
+      } catch (error) {
+        try {
+          recoverLifecycle(roots);
+        } catch (recoveryError) {
+          throw new AggregateError([error, recoveryError], `Activation failed: ${error.message}; recovery failed: ${recoveryError.message}`, { cause: error });
+        }
+        if (launcherWritten && !previous?.cli) removeLauncher(launcher.record);
+        throw error;
+      }
+    };
+    if (!updating) return await activate();
+    return await withServiceUpdateGate(async () => {
+      const activity = await inspectServiceInstances();
+      if (activity.unfenced.length) fail('update deferred: an unfenced SPECTRE service process is running');
+      if (activity.instances.some(instance => hasActiveLabWorkflow(instance.dataPath))) fail('update deferred: a Live Lab workflow is active');
+      if (activity.instances.length) fail('update deferred: a SPECTRE service is running');
+      return activate();
+    });
+  } catch (error) {
+    if (!statOrNull(roots.journal)) rmSync(installRoot, { recursive: true, force: true });
+    throw error;
+  }
+}
+
 
 function parseArgs(args) {
-  const command = args[0] === 'update' || args[0] === 'uninstall' ? args[0] : null;
+  const command = ['install', 'update', 'uninstall'].includes(args[0]) ? args[0] : null;
   const start = command ? 1 : 0;
-  const options = { command, json: false, check: false, apply: false, source: null, target: null, mode: null, data: null, confirmation: null };
+  const options = { command, json: false, check: false, apply: false, source: null, target: null, mode: null, data: null, confirmation: null, authorizeLegacyPath: null };
   for (let index = start; index < args.length; index++) {
     const arg = args[index];
     if (arg === '--json') { if (options.json) fail('duplicate option --json'); options.json = true; continue; }
     if (arg === '--check') { if (options.check) fail('duplicate option --check'); options.check = true; continue; }
     if (arg === '--apply') { if (options.apply) fail('duplicate option --apply'); options.apply = true; continue; }
-    if (arg === '--keep-data' || arg === '--purge-data') { if (options.mode) fail('choose exactly one uninstall mode'); options.mode = arg.slice(2); continue; }
-    if (['--source', '--target', '--data', '--confirm', '--confirmation'].includes(arg)) {
-      const key = arg === '--confirm' || arg === '--confirmation' ? 'confirmation' : arg.slice(2);
+    if (arg === '--keep-data' || arg === '--purge') { if (options.mode) fail('choose exactly one uninstall mode'); options.mode = arg === '--purge' ? 'purge-data' : 'keep-data'; continue; }
+    if (['--source', '--target', '--data', '--confirm', '--confirmation', '--authorize-legacy-path'].includes(arg)) {
+      const key = arg === '--confirm' || arg === '--confirmation' ? 'confirmation' : arg === '--authorize-legacy-path' ? 'authorizeLegacyPath' : arg.slice(2);
       if (options[key] !== null) fail(`duplicate option ${arg}`);
       const value = args[++index];
       if (!value || value.startsWith('-')) fail(`${arg} needs a value`);
@@ -174,29 +1303,88 @@ function parseArgs(args) {
   return options;
 }
 
-export async function runCli(args) {
-  const options = parseArgs(args);
+async function executeCli(options) {
   if (options.help) {
-    console.log('Usage: spectre update --check [--source PATH --target PATH]\n       spectre update --apply --source PATH --target PATH\n       spectre uninstall --keep-data [--data PATH]\n       spectre uninstall --purge-data --confirm "PURGE SPECTRE DATA" [--data PATH]');
+    console.log('Usage: spectre install --source <local-package-dir> [--authorize-legacy-path <exact-path>]\n       spectre update --source <local-package-dir>\n       spectre uninstall [--keep-data]\n       spectre uninstall --purge --confirm "PURGE SPECTRE DATA"');
     return 0;
   }
   let result;
-  if (options.command === 'update' || options.check || options.apply) {
-    if (options.command === 'uninstall' || options.mode || (options.check && options.apply)) fail('choose one update action');
-    if (!options.check && !options.apply) fail('update requires --check or --apply');
+  if (options.command === 'install') {
+    if (!options.source || options.target || options.mode || options.check || options.apply) fail('install requires --source and accepts only --authorize-legacy-path');
+    result = await lifecycleInstall(options.source, false, options.authorizeLegacyPath);
+  } else if (options.command === 'update' && !options.check && !options.apply) {
+    if (options.target || options.mode || options.authorizeLegacyPath) fail('update accepts only --source');
+    if (!options.source) fail('authorized SPECTRE release source is unavailable; provide --source <local-package-dir>');
+    result = await lifecycleInstall(options.source, true);
+  } else if (options.command === 'update' || options.check || options.apply) {
+    if (options.command === 'uninstall' || options.mode || options.authorizeLegacyPath || (options.check && options.apply)) fail('choose one update action');
+    if (!options.check && !options.apply) fail('update requires --source <local-package-dir>');
     result = options.check ? updateCheck(options) : applyUpdate(options);
   } else if (options.command === 'uninstall' || options.mode) {
-    if (options.source || options.target || options.check || options.apply) fail('--source, --target, --check and --apply are only valid for update');
-    result = uninstall(options);
+    if (options.source || options.target || options.check || options.apply || options.authorizeLegacyPath) fail('--source, --target, --check, --apply and --authorize-legacy-path are only valid for install or update');
+    result = await withServiceUpdateGate(async () => {
+      const activity = await inspectServiceInstances();
+      if (activity.unfenced.length) fail('uninstall deferred: an unfenced SPECTRE service process is running');
+      if (activity.instances.some(instance => hasActiveLabWorkflow(instance.dataPath))) fail('uninstall deferred: a Live Lab workflow is active');
+      if (activity.instances.length) fail('uninstall deferred: a SPECTRE service is running');
+      return uninstall({ ...options, mode: options.mode ?? 'keep-data' });
+    });
   } else {
-    fail('expected update or uninstall command');
+    fail('expected install, update or uninstall command');
+  }
+  const diagnostics = appendLifecycleDiagnostic(dirname(lifecycleRoots().manifest), {
+    operation: options.command ?? (options.apply ? 'update' : 'update_check'),
+    status: 'verified',
+    duration_ms: Math.max(0, Date.now() - options.startedAt),
+    version: result.version,
+    installation_path: result.installRoot ?? result.target,
+    resources_removed: result.removed_resources ?? [],
+    resources_retained: result.retained_resources ?? [],
+  });
+  result.diagnostic_history = diagnostics;
+  if (diagnostics.status === 'verified') {
+    const retained = new Map((result.retained_resources ?? []).map(resource => [resource.path, resource]));
+    retained.set(diagnostics.path, { path: diagnostics.path, ownership: 'verified', state: 'retained', reason: 'SPECTRE lifecycle diagnostics are retained for operator review' });
+    result.retained_resources = [...retained.values()];
   }
   if (options.json) console.log(JSON.stringify(result));
   else if (result.ready != null) console.log(`SPECTRE update check: ${result.ready ? 'ready' : 'not ready'}; ${result.reason}`);
-  else if (result.mode === 'keep-data') console.log(`SPECTRE uninstall: data preserved at ${result.data}; plugin pointer preserved`);
-  else if (result.mode === 'purge-data') console.log(`SPECTRE uninstall: data ${result.data.removed ? 'purged' : 'already absent'}; plugin pointer preserved`);
+  else if (result.mode === 'keep-data') console.log(`SPECTRE uninstall: data preserved at ${result.data.path}; ${result.pluginRemoved ? 'OMP plugin unregistered' : 'no plugin was removed'}`);
+  else if (result.mode === 'purge-data') console.log(`SPECTRE uninstall: data ${result.data.removed ? 'purged' : 'already absent'}; ${result.pluginRemoved ? 'OMP plugin unregistered' : 'no plugin was removed'}`);
+  else if (result.migrated) console.log(`SPECTRE installed: ${result.installRoot}; legacy backup=${result.backup}`);
+  else if (result.installed) console.log(`SPECTRE ${result.updated ? 'update' : 'install'} complete: ${result.installRoot}`);
   else console.log(`SPECTRE update applied: ${result.target}; backup=${result.backup}`);
+  if (!options.json) for (const resource of result.retained_resources ?? []) {
+    console.log(`Retained resource (${resource.ownership}) ${resource.path}: ${resource.reason}`);
+  }
   return 0;
+}
+
+export async function runCli(args) {
+  const options = parseArgs(args);
+  options.startedAt = Date.now();
+  try {
+    return await executeCli(options);
+  } catch (error) {
+    if (['install', 'update', 'uninstall'].includes(options.command)) {
+      const deferred = /deferred/i.test(error.message);
+      let retained = [];
+      let retainedStatus = 'verified';
+      try { retained = retainedResources(lifecycleRoots(), true); }
+      catch { retainedStatus = 'failed'; }
+      error.lifecycleDiagnostic = appendLifecycleDiagnostic(dirname(lifecycleRoots().manifest), {
+        operation: options.command,
+        status: deferred ? 'deferred' : 'failed',
+        result: deferred ? 'operation_deferred' : 'operation_failed',
+        failure: { name: error.name, code: error.code ?? null },
+        blockers: [deferred ? 'active SPECTRE service or workflow' : 'lifecycle operation failed', ...(retainedStatus === 'failed' ? ['retained-resource inventory failed'] : [])],
+        resources_retained: retained,
+        resources_retained_status: retainedStatus,
+        duration_ms: Math.max(0, Date.now() - options.startedAt),
+      });
+    }
+    throw error;
+  }
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === resolve(new URL(import.meta.url).pathname)) {

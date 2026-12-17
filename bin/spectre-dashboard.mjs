@@ -4,32 +4,30 @@ import { constants } from 'node:fs';
 import { lstat, open } from 'node:fs/promises';
 import { isAbsolute, join, resolve } from 'node:path';
 import { startDashboard, discoverLanHost } from '../src/dashboard.mjs';
-import { createDashboardConfig, dashboardConfigPath, isAllowedDashboardHost, readDashboardConfig, rotateDashboardConfig, writeDashboardConfig } from '../src/dashboard-auth.mjs';
+import { createDashboardConfig, dashboardConfigPath, isAllowedDashboardHost, promotionRuntimePaths, readDashboardConfig, rotateDashboardConfig, writeDashboardConfig } from '../src/dashboard-auth.mjs';
 import { startService } from '../src/service.mjs';
 import { PersistentStore } from '../src/storage.mjs';
+import { registerServiceInstance } from '../src/service-instance-registry.mjs';
+import { inspectLifecycleDashboard } from './spectre-lifecycle.mjs';
+import { closeLifecycleDiagnosticDescriptor, openLifecycleDiagnosticDescriptor } from '../src/lifecycle-diagnostics.mjs';
 
 const stateHome = process.env.XDG_STATE_HOME;
 const DEFAULT_DATA_PATH = join(stateHome && isAbsolute(stateHome) ? stateHome : join(homedir(), '.local', 'state'), 'spectre', 'state.db');
-const HELP = `Usage: spectre-dashboard.mjs [--lan] [--insecure-lan] [--tls-cert PATH] [--tls-key PATH] [--rotate-token] [--host IPv4] [--port PORT] [--config PATH] [--data PATH]
+const HELP = `Usage: spectre-dashboard.mjs [--lan] [--tls-cert PATH] [--tls-key PATH] [--rotate-token] [--host IPv4] [--port PORT] [--config PATH] [--data PATH]
 
 Binds to 127.0.0.1 by default. Use --lan to bind a configured or detected private IPv4 address.
-Non-loopback HTTP requires the explicit --insecure-lan opt-in; bearer tokens are sent without TLS.
-Supply --tls-cert and --tls-key for HTTPS, including LAN access. --insecure-lan cannot be combined with TLS.
-Readiness output reports https and insecure_lan so the URL security mode is explicit.
+Every non-loopback bind requires --tls-cert and --tls-key; plaintext LAN access is not supported.
+Readiness output reports whether HTTPS is active.
 The dashboard and loopback service share persistent state. --data overrides the default XDG state path.
 The first start generates an administrator token and prints it once after the server listens.
 Use --rotate-token to replace the administrator token in an existing config; the new token prints after the server listens.`;
 
 function parseArgs(args) {
-  const options = { lan: false, insecureLan: false, rotateToken: false, host: null, port: null, config: dashboardConfigPath(), data: DEFAULT_DATA_PATH, tlsCert: null, tlsKey: null };
+  const options = { lan: false, rotateToken: false, host: null, port: null, config: dashboardConfigPath(), data: DEFAULT_DATA_PATH, tlsCert: null, tlsKey: null };
   for (let index = 0; index < args.length; index++) {
     const arg = args[index];
     if (arg === '--lan') {
       options.lan = true;
-      continue;
-    }
-    if (arg === '--insecure-lan') {
-      options.insecureLan = true;
       continue;
     }
     if (arg === '--rotate-token') {
@@ -52,7 +50,6 @@ function parseArgs(args) {
     }
   }
   if ((options.tlsCert === null) !== (options.tlsKey === null)) throw new Error('--tls-cert and --tls-key must be provided together');
-  if (options.insecureLan && options.tlsCert !== null) throw new Error('--insecure-lan cannot be used with TLS');
   return options;
 }
 
@@ -118,11 +115,13 @@ async function main() {
   const port = options.port ?? config.bind.port;
   if (!isAllowedDashboardHost(host)) throw new Error('dashboard host must be loopback or a private IPv4 address');
   if (host !== '127.0.0.1' && !options.lan) throw new Error('binding outside 127.0.0.1 requires --lan');
-  if (!host.startsWith('127.') && !tls && !options.insecureLan) throw new Error('non-loopback HTTP requires --insecure-lan; provide --tls-cert and --tls-key for HTTPS');
+  if (!host.startsWith('127.') && !tls) throw new Error('non-loopback binds require --tls-cert and --tls-key for HTTPS');
 
   let store;
   let service;
   let dashboard;
+  let unregister;
+  let diagnosticFd;
   if (options.rotateToken) {
     ({ config, token } = rotateDashboardConfig(config));
     config.bind = { host, port };
@@ -130,14 +129,20 @@ async function main() {
   }
   try {
     process.umask(0o077);
+    const stateHome = process.env.XDG_STATE_HOME && isAbsolute(process.env.XDG_STATE_HOME)
+      ? process.env.XDG_STATE_HOME : join(homedir(), '.local', 'state');
+    diagnosticFd = openLifecycleDiagnosticDescriptor(join(stateHome, 'spectre'));
     store = new PersistentStore(options.data);
-    service = await startService({ host: '127.0.0.1', port: 0, store, onEvent: event => dashboard?.publishEvent(event) });
-    dashboard = await startDashboard({ host, port, credentials: config.credentials, store, tls, onSettingsChange: settings => service.applySettings(settings) });
+    unregister = await registerServiceInstance({ dataPath: options.data, serviceName: 'spectre-dashboard.mjs' });
+    service = await startService({ host: '127.0.0.1', port: 0, store, diagnosticFd, onEvent: event => dashboard?.publishEvent(event) });
+    dashboard = await startDashboard({ host, port, credentials: config.credentials, store, tls, livePreview: service.livePreview, liveLab: service.liveLab, lifecycle: inspectLifecycleDashboard, promotionRuntimePaths: promotionRuntimePaths(options.config), onSettingsChange: settings => service.applySettings(settings) });
     if (bootstrapped || rotated) await writeDashboardConfig(options.config, config, { replace: rotated });
   } catch (error) {
     if (dashboard) await dashboard.stop().catch(() => {});
     if (service) await service.stop().catch(() => {});
     else store?.close();
+    if (diagnosticFd !== undefined) closeLifecycleDiagnosticDescriptor(diagnosticFd);
+    await unregister?.().catch(() => {});
     throw error;
   }
 
@@ -156,6 +161,10 @@ async function main() {
     } catch (error) {
       stopError ??= error;
     }
+    if (diagnosticFd !== undefined) {
+      try { closeLifecycleDiagnosticDescriptor(diagnosticFd); } catch (error) { stopError ??= error; }
+    }
+    try { await unregister?.(); } catch (error) { stopError ??= error; }
     if (stopError) {
       console.error(`ERROR: dashboard stop failed: ${stopError.message}`);
       process.exit(1);
@@ -173,7 +182,7 @@ async function main() {
     service_port: Number(new URL(service.url).port),
     url: dashboard.url,
     https: dashboard.url.startsWith('https://'),
-    insecure_lan: options.insecureLan,
+    https: dashboard.url.startsWith('https://'),
     ...(bootstrapped || rotated ? { token } : {}),
     ...(rotated ? { rotated: true } : {}),
   }));

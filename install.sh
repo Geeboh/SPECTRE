@@ -19,28 +19,27 @@ if [[ "$MODE" == diagnose ]]; then
  exit $?
 fi
 if [[ "$MODE" == plugin ]]; then
- command -v omp >/dev/null || { echo 'omp CLI not found; install OMP first' >&2; exit 2; }
- if [[ ! -d "$HERE/node_modules/playwright" || ! -d "$HERE/node_modules/@playwright/test" ]]; then
-  command -v npm >/dev/null || { echo 'npm not found; install Node.js 24+ and npm first' >&2; exit 2; }
-  echo 'Installing pinned plugin dependencies with npm ci --ignore-scripts'
-  npm --prefix "$HERE" ci --ignore-scripts
- fi
- echo "Linking OMP plugin from $HERE"
- omp plugin link "$HERE"
+ NODE_BIN="$("$HERE/scripts/spectre-node-bootstrap.sh")"
+ export PATH="$(dirname "$NODE_BIN"):$PATH"
+ "$NODE_BIN" "$HERE/bin/spectre.mjs" install --source "$HERE"
  echo "--- Installation inventory (read-only) ---"
- node "$HERE/scripts/diagnose-install.mjs" || true
- echo 'IMPORTANT: Quit running OMP instances and START A NEW OMP PROCESS to load the new extension.'
- echo 'In new OMP: /pw-fast version (must say plugin v3.0.0-preview.1; runner v2.0.3); then /pw-fast doctor.'
+ "$NODE_BIN" "$HERE/scripts/diagnose-install.mjs" || true
+ if command -v omp >/dev/null; then
+  echo 'IMPORTANT: Quit running OMP instances and START A NEW OMP PROCESS to load the new extension.'
+  echo 'In new OMP: /spectre version (must say SPECTRE v3.0.0-rc.2); then /spectre doctor.'
+ else
+  echo 'SPECTRE is installed in standalone mode. OMP plugin commands and tools are unavailable.'
+ fi
  exit 0
 fi
-if [[ "$MODE" == global ]]; then dest="$HOME/.omp/agent/skills/playwright-fast"; else
+if [[ "$MODE" == global ]]; then dest="$HOME/.omp/agent/skills/spectre"; else
  [[ -d "$PROJECT" ]] || { echo 'Project directory missing' >&2; exit 2; }
- dest="$(cd "$PROJECT" && pwd)/.omp/skills/playwright-fast"
+ dest="$(cd "$PROJECT" && pwd)/.omp/skills/spectre"
 fi
 if [[ -e "$dest" ]]; then
  if (( ! FORCE )); then echo "Already exists: $dest (use --force)" >&2; exit 1; fi
  mv "$dest" "${dest}.bak.$(date +%s)"
 fi
 mkdir -p "$(dirname "$dest")"
-cp -a "$HERE/skills/playwright-fast" "$dest"
+cp -a "$HERE/skills/spectre" "$dest"
 echo "Installed standalone skill: $dest (plugin commands/tools unavailable in standalone mode)"

@@ -32,27 +32,38 @@ The unpublished Linux x86-64 archive is `.runtime/diagnostics/20261218-spectre-r
 
 The exact artifact passed clean install, public version, selftest S0/S1, a real Chromium test, repeat install, v2.0.3 migration, injected pre-manifest rollback, and data-preserving uninstall in disposable HOME/XDG/OMP-profile roots. Public doctor exited 0 with S0 passed; S2 was `blocked_by_host`, while S1/S3 were `not_run`. Repeat install kept one RC2 OMP registration. Migration preserved `timeout: 17321`, Chromium project selection, and a unique history marker. Rollback restored v2.0.3 without manual repair. Uninstall retained project settings/history and an unknown-path sentinel byte-for-byte.
 
-Candidate actions after obtaining and extracting the bundle:
+## RC2 installation instructions
 
-- Install: `./install.sh --plugin`.
-- Update: `spectre update --source /absolute/path/to/spectre-3.0.0-rc.2`.
-- Uninstall: `spectre uninstall`.
+Use these commands only with the extracted Linux x86-64 RC2 bundle.
 
-The direct lifecycle install command was tested; `./install.sh --plugin`, public bootstrap acquisition, and managed Node download were not. Update from a newer RC artifact was not tested. The candidate test used Node.js 24.23.0 and OMP 19.7.0, non-root access, and already-cached npm/browser dependencies. Network behavior is unverified. Other OS targets are untested and unclaimed. The clean uninstall's default `state.db` was absent before removal, so database-content preservation is unverified. This migration test does not establish rollback after an RC has committed active or a SPECTRE database migration.
+- INSTALL: `node /absolute/path/to/spectre-3.0.0-rc.2/bin/spectre.mjs install --source /absolute/path/to/spectre-3.0.0-rc.2`
+- UPDATE from v2.0.3: `node /absolute/path/to/spectre-3.0.0-rc.2/bin/spectre.mjs install --source /absolute/path/to/spectre-3.0.0-rc.2 --authorize-legacy-path /absolute/path/to/omp-playwright-fast-v2.0.3`
+- UNINSTALL and retain user data: `spectre uninstall`
+
+The Linux x86-64 archive was tested with Node.js 24.23.0 and OMP 19.7.0. The commands need write access to the user's home and OMP profile. They do not need root. npm and Chromium dependencies were cached during testing.
+
+The public launcher, repeat install, migration from v2.0.3, rollback before RC2 manifest commit, first Chromium use, and data-preserving uninstall passed on the exact archive. The `spectre update --source PATH` path was not exercised because no newer RC2 artifact exists.
+
+The archive's `./install.sh --plugin` instructions, public bootstrap acquisition, and managed Node download are unverified. Use the commands above instead. Network and offline behavior are unverified. No supported OS matrix is declared; other targets are not claimed.
+
+The migration test does not prove rollback after RC activation or a SPECTRE database migration. Uninstall retained settings, history, and an unknown-path sentinel. The default `state.db` did not exist before the clean uninstall, so database-content retention remains unverified.
+
+## Candidate source provenance
+
+The archive was built from the uncommitted RC1 package-tree snapshot at `/tmp/spectre-release-candidate/rc2-build.hdfkyL/source/spectre-3.0.0-rc.1`. The snapshot already had `omp-spectre@3.0.0-rc.2` metadata. The archive matches its packaged files and omits the source-only launcher regression test. It was not built from a Git commit. The source commit and tag are recorded below after reconciliation.
+
+## Published RC2
+
+RC2 is not published yet.
 
 ## Current commands and limits
 
-The repository does not provide one complete release action for every lifecycle stage.
+The repository's historical v3 preview installer linked the source checkout into OMP. RC2 replaces that package identity and lifecycle. Do not use the preview's `./install.sh --plugin` or the bundled RC2 installer as a verified route.
 
-**Install.** `./install.sh --plugin` links the current source directory into the active OMP profile. It does not download a release, verify artifact identity, or install browser binaries. The caller must already have the checkout.
+The tested candidate route used an already installed Node.js 24.23.0, OMP 19.7.0, and cached npm and Chromium dependencies. First-use dependency downloads, public bootstrap acquisition, and managed Node provisioning remain unverified.
 
-**Update.** `node bin/spectre.mjs update --apply --source "/absolute/staged-release" --target "/absolute/active-plugin"` replaces a caller-selected directory or symlink and keeps a backup. It does not verify the source version or integrity, migrate user state, or prove that the prior release can read migrated state.
+No macOS or Windows artifact was tested. The project declares no broader supported platform matrix.
 
-**Uninstall.** `omp plugin uninstall omp-playwright-fast` removes the named OMP plugin registration in the active profile. Preview with `omp plugin uninstall omp-playwright-fast --dry-run --json`. The preview names the plugin and source but not the resolved filesystem path. The uninstall command does not remove the linked source directory or SPECTRE data. The repository command `node bin/spectre.mjs uninstall --keep-data` preserves the database but does not remove the plugin registration.
-
-The source installer needs Bash, Node.js 24 or later, the OMP CLI, and write access to the source directory and active OMP profile. It does not request root access. If required npm packages are not cached, install may need network access. First-time Playwright browser downloads need network access. The installer does not install operating-system packages. Playwright's separate `--with-deps` option can require elevated privileges.
-
-The project does not declare supported operating systems. The current Linux x86_64 host is a test environment, not an advertised target. Do not infer macOS or Windows support from the Node.js engine range or Bash installer.
 
 ## Evidence recorded on 2026-12-17
 
@@ -62,6 +73,4 @@ An isolated Linux x86_64 probe used Node.js 24.23.0, OMP 19.7.0, and the actual 
 
 The RC2 local-candidate results above supersede the earlier statement that no version 3 artifact evidence existed. Public bootstrap acquisition and managed Node download remain unverified. No supported OS matrix is declared, and no other target is claimed.
 
-## Smallest next step
-
-Publication remains blocked. The only published GitHub releases observed are v2.0.0 and v2.0.3; no RC2 tag exists. The RC2 bundle identifies as `omp-spectre` 3.0.0-rc.2, while canonical `main` identifies as `omp-playwright-fast` 3.0.0-preview.1. The RC2 launcher fix is not represented by a canonical source commit. Canonical `main` is diverged from `origin/main`; other agents' unstaged `.gitignore` and `README.md` changes remain. Do not push or tag this candidate as a source-backed release until source identity and branch divergence are reconciled without disturbing those changes. The documented bootstrap and managed Node path also remain unverified.
+The local RC2 archive remains unpublished until its source commit is verified and pushed. The repository's only published releases are v2.0.0 and v2.0.3. The exact source snapshot was not present in any tracked branch. Preserve the archive and its SHA-256 while reconciling that source.

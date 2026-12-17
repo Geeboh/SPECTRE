@@ -3,10 +3,10 @@ import { closeSync, existsSync, fstatSync, fsyncSync, mkdirSync, openSync, readF
 import { cpus, freemem } from 'node:os';
 import { resolve, relative } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
-import { createCapabilityReport, createCommandResult } from '../src/contracts.mjs';
+import { createCapabilityReport, createCommandResult } from './contracts.mjs';
 import { spawnSync } from 'node:child_process';
 
-const RUNNER_VERSION = '2.0.3';
+const QA_ENGINE_VERSION = '3.0.0-rc.2';
 const ROOT = process.cwd();
 const DIR = resolve(ROOT, '.playwright-fast');
 const args = process.argv.slice(2);
@@ -166,6 +166,7 @@ function impacts() {
   return { selection:[...direct],mode:'selected',reason:'changed test files',files:delta.files,tests };
 }
 function runGitInfo() { const status=git(['rev-parse','--is-inside-work-tree']); return status.status===0; }
+if (command === '--help' || command === '-h' || args.includes('--help') || args.includes('-h')) { console.log('SPECTRE version|doctor|setup|plan|test|debug --profile quick|smoke|affected|failed|matrix|full --browser chromium|firefox|webkit|all --workers N --base REF --lines N --dry-run --with-deps'); process.exit(0); }
 for (let i=0;i<args.length;i++) {
   const x = args[i];
   if (['--profile','--browser','--workers','--base','--lines'].includes(x)) {
@@ -173,7 +174,6 @@ for (let i=0;i<args.length;i++) {
     const key = x.slice(2).replace(/-([a-z])/g, (_,s)=>s.toUpperCase()); opts[key] = args[++i];
   } else if (x==='--dry-run') opts.dryRun=true;
   else if (x==='--with-deps') opts.withDeps=true;
-  else if (x==='--help' || x==='-h') { console.log('pw-smart.mjs version|doctor|setup|plan|run|debug --profile quick|smoke|affected|failed|matrix|full --browser chromium|firefox|webkit|all --workers N --base REF --lines N --dry-run --with-deps'); process.exit(0); }
   else die(`unknown option ${x}`);
 }
 if (!['version','doctor','setup','plan','run','debug'].includes(command)) die('invalid command');
@@ -182,7 +182,7 @@ if (!browsers.includes(opts.browser)) die('invalid browser');
 if (opts.workers != null && (!/^\d+$/.test(String(opts.workers)) || +opts.workers<1 || +opts.workers>32)) die('workers must be 1..32');
 if (!/^\d+$/.test(String(opts.lines)) || +opts.lines<1 || +opts.lines>10000) die('lines must be 1..10000');
 const packagePresent = existsSync('package.json');
-if (command === 'version') { console.log(`Playwright Fast v2 runner v${RUNNER_VERSION}`); process.exit(0); }
+if (command === 'version') { console.log(`SPECTRE QA engine v${QA_ENGINE_VERSION}`); process.exit(0); }
 if (command === 'debug') {
   const consolePath = resolve(DIR, 'last-run.console.log');
   if (!existsSync(consolePath)) die('no captured console output; run Playwright first');
@@ -199,8 +199,8 @@ const cpu = cpus().length || 2;
 const mem = Math.max(1, Math.floor(freemem() / (1.5 * 1024**3)));
 const workers = opts.workers ? +opts.workers : Math.max(1, Math.min(4, Math.max(1, cpu-1), mem));
 const capabilities = createCapabilityReport({
-  backend: 'pw-smart',
-  backendVersion: RUNNER_VERSION,
+  backend: 'spectre-qa',
+  backendVersion: QA_ENGINE_VERSION,
   engine: opts.browser,
   features: {
     plan: { support: 'supported' },
@@ -210,7 +210,7 @@ const capabilities = createCapabilityReport({
   },
 });
 if (command==='doctor') {
-  console.log(JSON.stringify({ runnerVersion:RUNNER_VERSION, root: ROOT, packageJsonPresent:packagePresent, packageManager:pm, playwrightInstalled:hasPW, configPresent:hasConfig, git:runGitInfo(), cpu, availableMemoryGiB:+(freemem()/1024**3).toFixed(1), suggestedWorkers:workers, capabilities },null,2)); process.exit(0);
+  console.log(JSON.stringify({ runnerVersion:QA_ENGINE_VERSION, root: ROOT, packageJsonPresent:packagePresent, packageManager:pm, playwrightInstalled:hasPW, configPresent:hasConfig, git:runGitInfo(), cpu, availableMemoryGiB:+(freemem()/1024**3).toFixed(1), suggestedWorkers:workers, capabilities },null,2)); process.exit(0);
 }
 if (command==='setup') {
   const add = pm==='pnpm'?['pnpm',['add','-D','@playwright/test']]:pm==='yarn'?['yarn',['add','-D','@playwright/test']]:pm==='bun'?['bun',['add','-d','@playwright/test']]:['npm',['install','--save-dev','@playwright/test']];
@@ -236,7 +236,7 @@ if (!matrix && opts.browser!=='all') cli.push(`--project=${opts.browser}`);
 if (profile==='smoke') cli.push('--grep','@smoke');
 if (profile==='failed') cli.push('--last-failed');
 cli.push('--workers',String(workers));
-const plan={ runnerVersion:RUNNER_VERSION, action:command, profile, browser:chosen, workers, impact, selection, commandLine:[pw,...cli], dryRun:opts.dryRun, warning:profile==='affected' && impact.mode==='fallback-all'?`Full selected-browser fallback: ${impact.reason}`:null };
+const plan={ runnerVersion:QA_ENGINE_VERSION, action:command, profile, browser:chosen, workers, impact, selection, commandLine:[pw,...cli], dryRun:opts.dryRun, warning:profile==='affected' && impact.mode==='fallback-all'?`Full selected-browser fallback: ${impact.reason}`:null };
 console.log(JSON.stringify(plan,null,2));
 if (command==='plan'||opts.dryRun) process.exit(0);
 mkdirSync(DIR,{recursive:true});
@@ -325,8 +325,8 @@ try {
     },
     evidenceRefs:[entry.console,entry.report,entry.manifest].filter(Boolean),
     error:reportInvalid ? { code:'REPORT_INVALID', message:'Playwright produced an invalid or incomplete JSON report', recoverable:false } : noExecuted ? { code:'NO_EXECUTED_TESTS', message:'Playwright reported no executed tests', recoverable:false } : undefined,
-    backend:'pw-smart',
-    engineVersion:RUNNER_VERSION,
+    backend:'spectre-qa',
+    engineVersion:QA_ENGINE_VERSION,
   });
   entry.contract=contract;
   atomicWrite(manifestPath, JSON.stringify({ runId, status:outcome, console:entry.console, report:entry.report, sha256:{ console:sha256(consoleText), report:reportData===null ? null : sha256(reportData) } },null,2)+'\n');

@@ -1,10 +1,23 @@
+# SPECTRE 3.0.0-rc.2 release candidate
+
+- Fix public `spectre` launcher creation and verification during legacy migration; recover uncommitted activation without removing modified paths.
+- Verify repeat installation preserves a working public launcher.
+- The candidate remains unpublished; see the RC1 entry for unchanged platform and product limitations.
+
+# SPECTRE 3.0.0-rc.1 release candidate
+
+- The candidate packages the SPECTRE CLI, OMP command, tools, skill, Live Lab fixture, and model-independent self-test for Linux x86-64.
+- Final local regression passed with `npm test` (268 passed, 0 failed, 1 skipped) and `npm run live-lab:test` (3 passed) on Linux x86-64.
+- Built and installed the exact Linux x86-64 RC bundle in isolated HOME/XDG roots. Installed `doctor --json` and `selftest --json` passed applicable local levels; repeat install and data-preserving uninstall passed. The artifact remains unpublished.
+- Actual model-backed OMP tool invocation, cross-device LAN behavior, and a published bootstrap remain unverified. This is not a GA release.
+
 # v3.0.0-preview.1 — SPECTRE core preview
 - Keep existing v2 Playwright workflows available through `pw-smart` and `/pw-fast`; identify the plugin as v3.0.0-preview.1 and its runner as v2.0.3.
 - Link installation provisions pinned plugin dependencies with `npm ci --ignore-scripts` when absent, without installing OS packages or browser binaries.
 
 
 - Require Node.js 24+ for the v3.0.0-preview.1 OMP extension; the v2.0.3 runner remains directly usable with Node 20 and 22.
-- Add the v3 core-preview dashboard launcher through `node bin/spectre.mjs dashboard` and `node bin/spectre-dashboard.mjs`, with `--lan`, `--insecure-lan`, `--tls-cert PATH`, `--tls-key PATH`, `--host`, `--port`, `--config`, and `--data`. Loopback remains the default; `--lan` is required for a private LAN bind. Supplied certificate and key paths enable HTTPS LAN access; `--insecure-lan` explicitly opts into non-loopback HTTP and cannot be combined with TLS. The first start prints one administrator token, and hashed config credentials bind roles on the server.
+- Add the v3 core-preview dashboard launcher through `node bin/spectre.mjs dashboard` and `node bin/spectre-dashboard.mjs`, with `--lan`, `--tls-cert PATH`, `--tls-key PATH`, `--host`, `--port`, `--config`, and `--data`. Loopback remains the default; non-loopback binds require TLS, and plaintext LAN mode is not supported. The first start prints one administrator token, and hashed config credentials bind roles on the server.
 - Add loopback metadata sessions and explicit Chromium sessions through `browser_open`. Main-document control discovery is bounded and read-only. Browser clicks and actions are not supported; the LAN dashboard shares a private SQLite database with a loopback-only service and opens no browser debug port.
 - Document SQLite backup and restore with `spectre backup --data PATH --out PATH` and `spectre restore --data PATH --from PATH`. Backup and replacement restore use SQLite's backup API, refuse overwrite, and require a new `--backup PATH` when replacing existing data. v2 `pw-smart` and `/pw-fast` commands remain available. Cross-device LAN access needs manual testing per network; optional M5/M6 adapters are not included. This remains a preview, not a GA claim.
 - Add the local `spectre benchmark --iterations N --out PATH` baseline harness with package, commit, browser, cache, fixture, cold/warm, CPU, RSS, failure, retry, and artifact hash evidence. It reports no speedup claim.

@@ -1,0 +1,20 @@
+* { box-sizing: border-box; }
+:root { color-scheme: dark; font-family: ui-serif, Georgia, serif; background: #101218; color: #ece9e0; }
+body { margin: 0; min-width: 320px; }
+.lab { width: min(1120px, calc(100% - 48px)); margin: 0 auto; padding: 36px 0 24px; }
+.masthead { border-bottom: 1px solid #47464b; padding-bottom: 20px; }
+.eyebrow, .sign__eyebrow { color: #b6a578; font: 600 12px/1.4 ui-sans-serif, sans-serif; letter-spacing: .18em; }
+h1 { margin: 12px 0 0; font-size: clamp(30px, 5vw, 54px); font-weight: 500; }
+.stage { display: grid; grid-template-columns: minmax(0, 1fr) 220px; gap: 28px; align-items: start; padding: 42px 0; }
+.sign { min-height: 300px; display: flex; align-items: center; gap: 24px; padding: 36px; position: relative; overflow: hidden; border: 1px solid #98885d; background: linear-gradient(135deg, #27272c, #17171b); box-shadow: 0 18px 48px #0008; transition: width 180ms ease, opacity 180ms ease, transform 180ms ease; animation: breathe 4s ease-in-out infinite; }
+.sign__mark { color: #c5ac69; font-size: 116px; line-height: 1; opacity: .72; }
+.sign h2 { margin: 2px 0 10px; color: #d9c486; font-size: clamp(42px, 8vw, 82px); letter-spacing: .18em; line-height: 1; }
+.sign__copy { max-width: 32ch; color: #d0c9b8; font: 16px/1.6 ui-sans-serif, sans-serif; }
+.inspector { position: sticky; top: 16px; padding: 16px; border-left: 2px solid #98885d; font: 14px/1.5 ui-sans-serif, sans-serif; }
+.inspector p { display: flex; justify-content: space-between; gap: 12px; }
+.inspector a { color: #d9c486; }
+footer { border-top: 1px solid #47464b; color: #aaa6a0; font: 13px/1.5 ui-sans-serif, sans-serif; }
+@keyframes breathe { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-3px); } }
+@media (max-width: 960px) { .lab { width: min(100% - 32px, 760px); } .stage { grid-template-columns: 1fr; gap: 16px; padding: 30px 0; } .sign { min-height: 260px; } .inspector { position: static; } }
+@media (max-width: 600px) { .lab { width: calc(100% - 24px); padding-top: 20px; } .stage { padding: 22px 0; } .sign { min-height: 240px; gap: 12px; padding: 20px 14px; } .sign__mark { font-size: 64px; } .sign h2 { font-size: 42px; } .sign__copy { font-size: 14px; } }
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; scroll-behavior: auto !important; transition-duration: .01ms !important; } #motion { opacity: .4; } }

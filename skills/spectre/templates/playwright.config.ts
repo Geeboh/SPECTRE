@@ -1,7 +1,7 @@
 import { defineConfig, devices } from '@playwright/test';
 
 // Copy only if your project doesn't already have a Playwright config.
-const workers = process.env.PW_WORKERS ? Number(process.env.PW_WORKERS) : (process.env.CI ? 2 : 4);
+const workers = process.env.CI ? 2 : 4;
 export default defineConfig({
   testDir: './tests/e2e',
   fullyParallel: false, // safe default: files parallel, tests in each file ordered
@@ -12,7 +12,7 @@ export default defineConfig({
   expect: { timeout: 5_000 },
   reporter: [['line'], ['html', { open: 'never' }]],
   use: {
-    baseURL: process.env.PW_BASE_URL || 'http://127.0.0.1:3000',
+    baseURL: process.env.APP_BASE_URL || 'http://127.0.0.1:3000',
     trace: 'retain-on-failure',
     screenshot: 'only-on-failure',
     video: 'off',

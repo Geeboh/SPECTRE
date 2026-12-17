@@ -1,8 +1,8 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { constants } from 'node:fs';
 import { link, lstat, mkdir, open, rename, rm, writeFile } from 'node:fs/promises';
-import { homedir } from 'node:os';
-import { dirname, isAbsolute, join } from 'node:path';
+import { homedir, tmpdir } from 'node:os';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 
 const ROLES = new Set(['viewer', 'operator', 'administrator']);
 const DEFAULT_PORT = 4173;
@@ -22,6 +22,14 @@ export function isAllowedDashboardHost(host) {
 export function dashboardConfigPath() {
   const root = process.env.XDG_CONFIG_HOME;
   return join(root && isAbsolute(root) ? root : join(homedir(), '.config'), 'spectre', 'dashboard-auth.json');
+}
+
+export function promotionRuntimePaths(configPath = dashboardConfigPath()) {
+  if (typeof process.getuid !== 'function') throw new Error('promotion IPC requires a local OS user ID');
+  const uid = process.getuid();
+  const key = createHash('sha256').update(resolve(configPath)).digest('hex').slice(0, 24);
+  const directory = join(tmpdir(), `spectre-${uid}`);
+  return { directory, socketPath: join(directory, `promotion-${key}.sock`) };
 }
 
 export function hashDashboardToken(token) {
@@ -89,6 +97,19 @@ export function rotateDashboardConfig(config) {
 export function credentialForDashboardToken(credentials, token) {
   if (typeof token !== 'string') return null;
   const digest = Buffer.from(hashDashboardToken(token).slice('sha256:'.length), 'hex');
+  for (const credential of credentials) {
+    if (!credential.enabled) continue;
+    const expected = Buffer.from(credential.token_hash.slice('sha256:'.length), 'hex');
+    if (digest.length === expected.length && timingSafeEqual(digest, expected)) {
+      return { credential_id: credential.id, role: credential.role };
+    }
+  }
+  return null;
+}
+
+export function credentialForDashboardHash(credentials, tokenHash) {
+  if (typeof tokenHash !== 'string' || !/^sha256:[0-9a-f]{64}$/.test(tokenHash)) return null;
+  const digest = Buffer.from(tokenHash.slice('sha256:'.length), 'hex');
   for (const credential of credentials) {
     if (!credential.enabled) continue;
     const expected = Buffer.from(credential.token_hash.slice('sha256:'.length), 'hex');
