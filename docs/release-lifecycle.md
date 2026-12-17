@@ -50,11 +50,11 @@ The migration test does not prove rollback after RC activation or a SPECTRE data
 
 ## Candidate source provenance
 
-The archive was built from the uncommitted RC1 package-tree snapshot at `/tmp/spectre-release-candidate/rc2-build.hdfkyL/source/spectre-3.0.0-rc.1`. The snapshot already had `omp-spectre@3.0.0-rc.2` metadata. The archive matches its packaged files and omits the source-only launcher regression test. It was not built from a Git commit. The source commit and tag are recorded below after reconciliation.
+The archive was built from the uncommitted RC1 package-tree snapshot at `/tmp/spectre-release-candidate/rc2-build.hdfkyL/source/spectre-3.0.0-rc.1`. The snapshot already had `omp-spectre@3.0.0-rc.2` metadata. Its 49 packaged files match the archive; the source-only launcher regression test is excluded. Commit `5d2c9f7f155fe48319aa97f9f2e8918574683f6b` reconciles the source after the archive was built. The archive was not built from that commit.
 
-## Published RC2
+## RC2 release page
 
-RC2 is not published yet.
+Target URL: https://github.com/Geeboh/SPECTRE/releases/tag/v3.0.0-rc.2. Publication is pending.
 
 ## Current commands and limits
 
@@ -73,4 +73,4 @@ An isolated Linux x86_64 probe used Node.js 24.23.0, OMP 19.7.0, and the actual 
 
 The RC2 local-candidate results above supersede the earlier statement that no version 3 artifact evidence existed. Public bootstrap acquisition and managed Node download remain unverified. No supported OS matrix is declared, and no other target is claimed.
 
-The local RC2 archive remains unpublished until its source commit is verified and pushed. The repository's only published releases are v2.0.0 and v2.0.3. The exact source snapshot was not present in any tracked branch. Preserve the archive and its SHA-256 while reconciling that source.
+The RC2 source reconciliation is committed locally as `5d2c9f7f155fe48319aa97f9f2e8918574683f6b`. Local main has 25 commits absent upstream and one upstream-only commit. The release tag will target a separate non-overwriting release branch; upstream main remains unchanged. The archive SHA-256 remains `67fee7066a9fd8889374d11499f778c01d688180f72a2a46d55e8574a42f1335`.
