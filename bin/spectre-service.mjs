@@ -1,6 +1,10 @@
 #!/usr/bin/env node
 import { SERVICE_VERSION, startService } from '../src/service.mjs';
 import { PersistentStore } from '../src/storage.mjs';
+import { homedir } from 'node:os';
+import { isAbsolute, join } from 'node:path';
+import { registerServiceInstance } from '../src/service-instance-registry.mjs';
+import { closeLifecycleDiagnosticDescriptor, openLifecycleDiagnosticDescriptor } from '../src/lifecycle-diagnostics.mjs';
 
 const args = process.argv.slice(2);
 let host = '127.0.0.1';
@@ -34,10 +38,19 @@ if (!process.env.SPECTRE_OPERATOR_TOKEN) fail('SPECTRE_OPERATOR_TOKEN is require
 
 let service;
 let store;
+let unregister;
+let diagnosticFd;
+const stateHome = process.env.XDG_STATE_HOME;
+const stateDirectory = join(stateHome && isAbsolute(stateHome) ? stateHome : join(homedir(), '.local', 'state'), 'spectre');
+const dataPath = data ?? join(stateDirectory, 'state.db');
 try {
+  unregister = await registerServiceInstance({ dataPath, serviceName: 'spectre-service.mjs' });
+  diagnosticFd = openLifecycleDiagnosticDescriptor(stateDirectory);
   store = data ? new PersistentStore(data) : null;
-  service = await startService({ host, port, store, operatorToken: process.env.SPECTRE_OPERATOR_TOKEN });
+  service = await startService({ host, port, store, diagnosticFd, operatorToken: process.env.SPECTRE_OPERATOR_TOKEN });
 } catch (error) {
+  await unregister?.().catch(() => {});
+  if (diagnosticFd !== undefined) closeLifecycleDiagnosticDescriptor(diagnosticFd);
   console.error(`ERROR: ${error.message}`);
   store?.close();
   process.exit(1);
@@ -51,8 +64,13 @@ async function stop() {
   stopping = true;
   try {
     await service.stop();
+    closeLifecycleDiagnosticDescriptor(diagnosticFd);
+    diagnosticFd = undefined;
+    await unregister?.();
     process.exit(0);
   } catch (error) {
+    if (diagnosticFd !== undefined) closeLifecycleDiagnosticDescriptor(diagnosticFd);
+    await unregister?.().catch(() => {});
     console.error(`ERROR: service stop failed: ${error.message}`);
     process.exit(1);
   }

@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import dns from 'node:dns/promises';
 import { isIP } from 'node:net';
 import { chromium, firefox, webkit } from 'playwright';
+import { BrowserSupervisor } from './browser-supervisor.mjs';
 
 const BROWSERS = { chromium, firefox, webkit };
 const MAX_TEXT = 4096;
@@ -11,6 +12,7 @@ const MAX_NETWORK_EVENTS = 128;
 const CLOSE_TIMEOUT_MS = 5000;
 const OPEN_TIMEOUT_MS = 30_000;
 const ACTION_TIMEOUT_MS = 5000;
+const MAX_PREVIEW_PIXELS = 12_000_000;
 const MAX_CONTROL_COUNT = 64;
 const CONTROL_SELECTOR = 'button, [role="button"], input[type="button"], input[type="submit"], input[type="reset"], input[type="checkbox"], input[type="radio"], select, textarea, a[href]';
 const LOOPBACK_HOSTNAMES = new Set(['localhost', 'localhost.']);
@@ -130,12 +132,14 @@ function browserError(code, message) {
   return error;
 }
 async function closeResources(context, browser) {
-  if (context) void Promise.resolve().then(() => context.close()).catch(() => {});
-  if (!browser) return true;
   let timer;
   try {
     return await Promise.race([
-      Promise.resolve().then(() => browser.close()).then(() => true, () => false),
+      (async () => {
+        await context?.close();
+        await browser?.close();
+        return true;
+      })().catch(() => false),
       new Promise(resolve => {
         timer = setTimeout(() => resolve(false), CLOSE_TIMEOUT_MS);
         timer.unref?.();
@@ -153,11 +157,81 @@ function throwIfAborted(signal) {
 function copy(session) {
   return { ...session, allowed_origins: [...session.allowed_origins], capabilities: [...session.capabilities] };
 }
+function cssRule({ selector, media, declarations }) {
+  const rule = `${selector} { ${declarations.map(({ property, value }) => `${property}: ${value} !important`).join('; ')} }`;
+  return media ? `@media ${media} { ${rule} }` : rule;
+}
+
+function validateViewport(viewport, { initial = false } = {}) {
+  if (!viewport || typeof viewport !== 'object' || Array.isArray(viewport)) {
+    throw browserError('INVALID_INPUT', 'viewport must be an object');
+  }
+  const allowed = new Set(['width', 'height', 'device_scale_factor', 'reduced_motion']);
+  if (Object.keys(viewport).some(key => !allowed.has(key))) throw browserError('INVALID_INPUT', 'viewport contains an unsupported field');
+  if (!Number.isInteger(viewport.width) || viewport.width < 1 || viewport.width > 4096 ||
+      !Number.isInteger(viewport.height) || viewport.height < 1 || viewport.height > 4096) {
+    throw browserError('INVALID_INPUT', 'viewport width and height must be integers from 1 to 4096');
+  }
+  if (viewport.device_scale_factor !== undefined &&
+      (!Number.isFinite(viewport.device_scale_factor) || viewport.device_scale_factor < 0.5 || viewport.device_scale_factor > 3)) {
+    throw browserError('INVALID_INPUT', 'viewport device_scale_factor must be between 0.5 and 3');
+  }
+  if (viewport.reduced_motion !== undefined && typeof viewport.reduced_motion !== 'boolean') {
+    throw browserError('INVALID_INPUT', 'viewport reduced_motion must be boolean');
+  }
+  if (!initial && viewport.device_scale_factor !== undefined) {
+    throw browserError('UNSUPPORTED_CAPABILITY', 'device_scale_factor cannot be changed after browser session startup');
+  }
+}
+
+function cssLocator(page, selector) {
+  if (typeof selector !== 'string' || selector.length < 1 || selector.length > 256 || selector.includes('>>')) {
+    throw browserError('INVALID_INPUT', 'selector must be a bounded CSS selector');
+  }
+  return page.locator(`css=${selector}`);
+}
+
+async function requireUniqueCssTarget(page, selector) {
+  const locator = cssLocator(page, selector);
+  try {
+    if (await locator.count() !== 1) throw browserError('INVALID_INPUT', 'CSS selector must match exactly one element');
+  } catch (error) {
+    if (error.code === 'INVALID_INPUT') throw error;
+    throw browserError('INVALID_INPUT', 'CSS selector is invalid');
+  }
+  return locator;
+}
+
+async function computedStyle(locator) {
+  return locator.evaluate(element => {
+    const style = getComputedStyle(element);
+    return {
+      display: style.display,
+      position: style.position,
+      color: style.color,
+      background_color: style.backgroundColor,
+      width: style.width,
+      height: style.height,
+      margin_top: style.marginTop,
+      margin_right: style.marginRight,
+      margin_bottom: style.marginBottom,
+      margin_left: style.marginLeft,
+      opacity: style.opacity,
+    };
+  });
+}
+
 export class BrowserSessionManager extends EventEmitter {
   #sessions = new Map();
+  #supervisor;
 
-  constructor() {
+  constructor({ diagnosticFd = null } = {}) {
     super();
+    this.#supervisor = new BrowserSupervisor({ diagnosticFd });
+  }
+
+  retainedResources() {
+    return this.#supervisor.retainedResources();
   }
   #clearControlRefs(item, dispose = true) {
     if (dispose) {
@@ -165,6 +239,14 @@ export class BrowserSessionManager extends EventEmitter {
     }
     item.controlRefs.clear();
   }
+  async #closeItemResources(item, context = item.context, browser = item.browser) {
+    const clientClosed = await closeResources(context, browser);
+    const guardianClosed = item.supervisorGeneration === null
+      ? await this.#supervisor.close(item.session.session_id)
+      : await this.#supervisor.close(item.session.session_id, item.supervisorGeneration);
+    return clientClosed && guardianClosed;
+  }
+
 
   #fail(item, code = 'BROWSER_DISCONNECTED') {
     if (!['starting', 'ready'].includes(item.session.state)) return;
@@ -172,7 +254,10 @@ export class BrowserSessionManager extends EventEmitter {
     item.session = { ...item.session, state: 'failed', revision: item.session.revision + 1 };
     const { context, browser } = item;
     item.context = item.browser = item.page = null;
-    item.failureClosePromise = closeResources(context, browser);
+    item.failureClosePromise = this.#closeItemResources(item, context, browser).then(closed => {
+      if (!closed) item.session = { ...item.session, state: 'cleanup_unverified', revision: item.session.revision + 1 };
+      return closed;
+    });
     this.emit('failed', item.session.session_id, code);
     return item.failureClosePromise;
   }
@@ -195,7 +280,109 @@ export class BrowserSessionManager extends EventEmitter {
     }
   }
 
-  async open({ engine = 'chromium', url, allowedOrigins = [], headless = true, signal } = {}) {
+
+  async #applyCandidateManifest(item, page = item.page, expectedGeneration) {
+    if (!item.candidateManifest || !page || page.isClosed()) return;
+    const url = page.url();
+    await assertNavigationTarget(url, item.session.allowed_origins);
+    const rules = [];
+    for (const patch of item.candidateManifest) {
+      await requireUniqueCssTarget(page, patch.selector);
+      rules.push(cssRule(patch));
+    }
+    if (expectedGeneration !== undefined &&
+        (item.documentGeneration !== expectedGeneration || page.url() !== url)) return;
+    if (item.candidateStyleElement) {
+      await item.candidateStyleElement.evaluate(element => element.remove()).catch(() => {});
+      await item.candidateStyleElement.dispose().catch(() => {});
+      item.candidateStyleElement = null;
+    }
+    if (rules.length) {
+      const element = await page.addStyleTag({ content: rules.join('\n') });
+      await element.evaluate((style, marker) => style.setAttribute('data-spectre-candidate-styles', marker), item.styleMarker);
+      item.candidateStyleElement = element;
+    }
+  }
+
+  async documentGeneration(sessionId) {
+    const item = this.#sessions.get(sessionId);
+    if (!item) throw browserError('SESSION_NOT_FOUND', `session ${sessionId} was not found`);
+    await this.#assertAllowed(item);
+    await item.candidateReplayPromise;
+    if (item.candidateStyleError) throw item.candidateStyleError;
+    await this.#assertAllowed(item);
+    return item.documentGeneration;
+  }
+
+  async applyCandidateStyles(sessionId, candidateId, patches) {
+    const item = this.#sessions.get(sessionId);
+    if (!item) throw browserError('SESSION_NOT_FOUND', `session ${sessionId} was not found`);
+    if (typeof candidateId !== 'string' || !candidateId || !Array.isArray(patches)) {
+      throw browserError('INVALID_INPUT', 'candidateId and patches are required');
+    }
+    await this.#assertAllowed(item);
+    const manifest = patches.map(patch => ({
+      selector: patch.selector,
+      media: patch.media,
+      declarations: patch.declarations?.map(declaration => ({ property: declaration.property, value: declaration.value })),
+    }));
+    const page = item.page;
+    const generation = item.documentGeneration;
+    const previousManifest = item.candidateManifest;
+    item.candidateManifest = manifest;
+    try {
+      await this.#applyCandidateManifest(item, page);
+      await this.#assertAllowed(item);
+      if (item.page !== page || item.documentGeneration !== generation) {
+        throw browserError('STALE_REFERENCE', 'page changed while candidate styles were applied');
+      }
+      item.candidateStyleError = null;
+      return { document_generation: generation };
+    } catch (error) {
+      item.candidateManifest = previousManifest ?? [];
+      try {
+        await this.#applyCandidateManifest(item, page, generation);
+      } catch (restoreError) {
+        item.candidateStyleError = restoreError;
+      } finally {
+        item.candidateManifest = previousManifest;
+      }
+      throw error;
+    }
+  }
+
+  async setViewport(sessionId, viewport) {
+    const item = this.#sessions.get(sessionId);
+    if (!item) throw browserError('SESSION_NOT_FOUND', `session ${sessionId} was not found`);
+    validateViewport(viewport);
+    await this.#assertAllowed(item);
+    await item.page.setViewportSize({ width: viewport.width, height: viewport.height });
+    if (viewport.reduced_motion !== undefined) {
+      await item.page.emulateMedia({ reducedMotion: viewport.reduced_motion ? 'reduce' : 'no-preference' });
+    }
+    await this.#assertAllowed(item);
+    item.viewport = { ...item.viewport, ...viewport };
+  }
+  viewport(sessionId) {
+    const item = this.#sessions.get(sessionId);
+    if (!item || item.session.state !== 'ready' || !item.page) throw browserError('SESSION_CLOSED', `session ${sessionId} is not ready`);
+    return { ...item.viewport };
+  }
+
+
+  async inspectComputedStyle(sessionId, selector) {
+    const item = this.#sessions.get(sessionId);
+    if (!item) throw browserError('SESSION_NOT_FOUND', `session ${sessionId} was not found`);
+    await item.candidateReplayPromise;
+    if (item.candidateStyleError) throw item.candidateStyleError;
+    await this.#assertAllowed(item);
+    const locator = await requireUniqueCssTarget(item.page, selector);
+    const [computed, box] = await Promise.all([computedStyle(locator), locator.boundingBox()]);
+    await this.#assertAllowed(item);
+    return { selector, computed, box };
+  }
+
+  async open({ engine = 'chromium', url, allowedOrigins = [], headless = true, signal, viewport } = {}) {
     if (!Object.hasOwn(BROWSERS, engine)) throw browserError('UNSUPPORTED_CAPABILITY', `browser engine ${engine} is unavailable`);
     if (typeof url !== 'string' || url.trim() === '') throw browserError('INVALID_INPUT', 'url is required');
     if (!Array.isArray(allowedOrigins) || allowedOrigins.some(origin => typeof origin !== 'string' || origin.trim() === '')) throw browserError('INVALID_INPUT', 'allowedOrigins must contain non-empty strings');
@@ -207,6 +394,7 @@ export class BrowserSessionManager extends EventEmitter {
     }
     if (!['http:', 'https:'].includes(target.protocol)) throw browserError('INVALID_INPUT', 'url must use http or https');
     if (allowedOrigins.some(origin => origin.includes('*'))) throw browserError('INVALID_INPUT', 'allowedOrigins cannot contain wildcard hosts');
+    if (viewport !== undefined) validateViewport(viewport, { initial: true });
     await assertNavigationTarget(url, allowedOrigins);
     throwIfAborted(signal);
 
@@ -228,6 +416,7 @@ export class BrowserSessionManager extends EventEmitter {
         allowed_origins: [...allowedOrigins],
         capabilities: ['page.goto', 'page.title', 'inspect.dom', 'inspect.console', 'inspect.network', 'inspect.a11y', 'inspect.css', 'inspect.storage', 'inspect.performance'],
       },
+      supervisorGeneration: null,
       browser: null,
       context: null,
       page: null,
@@ -238,35 +427,71 @@ export class BrowserSessionManager extends EventEmitter {
       controlRefs: new Map(),
       documentGeneration: 0,
       navigationPolicyError: null,
+      candidateManifest: null,
+      styleMarker: randomUUID(),
+      candidateStyleError: null,
+      viewport: { width: viewport?.width ?? 1280, height: viewport?.height ?? 720, device_scale_factor: viewport?.device_scale_factor ?? 1, reduced_motion: viewport?.reduced_motion ?? false },
     };
     const cleanup = () => {
-      if (!cleanupPromise) cleanupPromise = closeResources(context, browser);
+      if (!cleanupPromise) cleanupPromise = item.failureClosePromise ?? this.#closeItemResources(item, context, browser);
       return cleanupPromise;
     };
     const abortOpen = () => {
-      if (!browser) return;
       void cleanup();
     };
+    this.#sessions.set(sessionId, item);
     try {
-      browser = await BROWSERS[engine].launch({ headless, timeout: OPEN_TIMEOUT_MS });
-      item.browser = browser;
-      this.#sessions.set(sessionId, item);
       signal?.addEventListener('abort', abortOpen, { once: true });
       throwIfAborted(signal);
-      context = await browser.newContext();
+      const supervised = await this.#supervisor.start(sessionId, engine, headless);
+      item.supervisorGeneration = supervised.generation;
+      throwIfAborted(signal);
+      browser = await BROWSERS[engine].connect(supervised.endpoint, { timeout: OPEN_TIMEOUT_MS });
+      item.browser = browser;
+      throwIfAborted(signal);
+      context = await browser.newContext(viewport ? {
+        viewport: { width: viewport.width, height: viewport.height },
+        ...(viewport.device_scale_factor === undefined ? {} : { deviceScaleFactor: viewport.device_scale_factor }),
+        ...(viewport.reduced_motion === undefined ? {} : { reducedMotion: viewport.reduced_motion ? 'reduce' : 'no-preference' }),
+      } : {});
       item.context = context;
       throwIfAborted(signal);
       page = await context.newPage();
       item.page = page;
       browser.on('disconnected', () => this.#fail(item));
+      const pendingMainFrameRequests = new Set();
+      const isMainFrameNavigation = request => {
+        if (!request.isNavigationRequest()) return false;
+        try {
+          return request.frame() === page.mainFrame();
+        } catch {
+          return false;
+        }
+      };
+      page.on('request', request => {
+        if (isMainFrameNavigation(request)) pendingMainFrameRequests.add(request);
+      });
+      page.on('requestfailed', request => pendingMainFrameRequests.delete(request));
       page.on('framenavigated', frame => {
         if (frame === page.mainFrame()) {
-          item.documentGeneration++;
+          if (pendingMainFrameRequests.size) {
+            item.documentGeneration++;
+            pendingMainFrameRequests.clear();
+          }
           this.#clearControlRefs(item, false);
           void assertNavigationTarget(frame.url(), allowedOrigins).catch(error => {
             item.navigationPolicyError ??= error;
           });
         }
+      });
+      page.on('domcontentloaded', () => {
+        const generation = item.documentGeneration;
+        const replay = this.#applyCandidateManifest(item, page, generation).then(() => {
+          if (item.documentGeneration === generation) item.candidateStyleError = null;
+        }).catch(error => {
+          item.candidateStyleError = error;
+        });
+        item.candidateReplayPromise = replay;
       });
       await page.route('**/*', async (route, request) => {
         if (!request.isNavigationRequest()) return route.continue();
@@ -323,10 +548,12 @@ export class BrowserSessionManager extends EventEmitter {
       };
       return copy(item.session);
     } catch (error) {
-      if (item.navigationPolicyError) error = item.navigationPolicyError;
+      if (signal?.aborted) error = browserError('REQUEST_ABORTED', 'browser session opening was canceled');
       const closed = await cleanup();
       item.browser = item.context = item.page = null;
-      item.session = { ...item.session, state: error.code === 'UNTRUSTED_ORIGIN' || item.session.state === 'failed' || !closed ? 'failed' : 'closed', revision: item.session.revision + 1 };
+      const state = !closed ? 'cleanup_unverified'
+        : error.code === 'UNTRUSTED_ORIGIN' || item.session.state === 'failed' ? 'failed' : 'closed';
+      item.session = { ...item.session, state, revision: item.session.revision + 1 };
       if (error.code) throw error;
       throw browserError('BROWSER_LAUNCH_FAILED', String(error.message));
     } finally {
@@ -507,17 +734,8 @@ export class BrowserSessionManager extends EventEmitter {
     if (source === 'network') return { ...base, events: item.networkEvents.map(event => ({ ...event })), truncated: item.networkTruncated };
     if (source === 'css') {
       const selector = options.selector;
-      if (typeof selector !== 'string' || selector.length === 0 || selector.length > 256) throw browserError('INVALID_INPUT', 'css selector must be 1 to 256 characters');
-      const locator = item.page.locator(selector);
-      const [box, computed] = await Promise.all([
-        locator.boundingBox(),
-        locator.evaluate(element => {
-          const style = getComputedStyle(element);
-          return { display: style.display, position: style.position, color: style.color, background_color: style.backgroundColor, width: style.width, height: style.height };
-        }),
-      ]);
-      await this.#assertAllowed(item);
-      return { ...base, selector, computed, box };
+      const result = await this.inspectComputedStyle(sessionId, selector);
+      return { ...base, ...result };
     }
     if (source === 'storage') {
       const cookies = (await item.context.cookies()).slice(0, 64).map(cookie => ({
@@ -549,6 +767,58 @@ export class BrowserSessionManager extends EventEmitter {
     throw browserError('UNSUPPORTED_INSPECTION', `inspection source ${source} is unavailable`);
   }
 
+  async capturePreview(sessionId, { signal } = {}) {
+    const item = this.#sessions.get(sessionId);
+    if (!item) throw browserError('SESSION_NOT_FOUND', `session ${sessionId} was not found`);
+    if (signal?.aborted) throw browserError('REQUEST_ABORTED', 'preview capture was canceled');
+    await this.#assertAllowed(item);
+    const page = item.page;
+    const generation = item.documentGeneration;
+    const { width, height, device_scale_factor: scale } = item.viewport;
+    const pixels = Math.ceil(width * scale) * Math.ceil(height * scale);
+    if (pixels > MAX_PREVIEW_PIXELS) {
+      throw browserError('PREVIEW_PIXEL_LIMIT', 'preview exceeds the 12 megapixel limit');
+    }
+    let png;
+    try {
+      png = await page.screenshot({ type: 'png', fullPage: false, timeout: 2500, signal });
+    } catch (error) {
+      if (signal?.aborted) throw browserError('REQUEST_ABORTED', 'preview capture was canceled');
+      if (item.session.state !== 'ready' || !item.page || item.page.isClosed()) throw browserError('BROWSER_DISCONNECTED', 'browser session is unavailable');
+      if (error.name === 'TimeoutError') throw browserError('ACTION_TIMEOUT', 'preview capture exceeded 2.5 seconds');
+      throw browserError('BROWSER_ACTION_FAILED', 'preview capture failed');
+    }
+    await this.#assertAllowed(item);
+    if (item.documentGeneration !== generation) throw browserError('STALE_DOCUMENT_GENERATION', 'browser document changed during preview capture');
+    if (item.page !== page) throw browserError('SESSION_CLOSED', `session ${sessionId} is not ready`);
+    if (png.length > 4 * 1024 * 1024) throw browserError('RESPONSE_TOO_LARGE', 'preview frame exceeds the 4 MiB limit');
+    return { png, captured_at: new Date().toISOString(), document_generation: generation };
+  }
+
+  async inspectPreviewTarget(sessionId, selector) {
+    const item = this.#sessions.get(sessionId);
+    if (!item) throw browserError('SESSION_NOT_FOUND', `session ${sessionId} was not found`);
+    if (typeof selector !== 'string' || selector.length < 1 || selector.length > 256 || selector.includes('>>')) {
+      throw browserError('INVALID_INPUT', 'target selector must be a bounded CSS selector');
+    }
+    await this.#assertAllowed(item);
+    const target = item.page.locator(`css=${selector}`);
+    let box;
+    try {
+      if (await target.count() !== 1) throw browserError('INVALID_INPUT', 'target selector must match exactly one element');
+      box = await target.boundingBox();
+    } catch (error) {
+      if (error.code === 'INVALID_INPUT') throw error;
+      if (item.session.state !== 'ready' || !item.page || item.page.isClosed()) {
+        throw browserError('BROWSER_DISCONNECTED', 'browser session is unavailable');
+      }
+      throw browserError('INVALID_INPUT', 'target selector is invalid or stale');
+    }
+    if (!box || box.width <= 0 || box.height <= 0) throw browserError('INVALID_INPUT', 'selected target is not visible');
+    await this.#assertAllowed(item);
+    return { selector, box };
+  }
+
   async close(sessionId) {
     const item = this.#sessions.get(sessionId);
     if (!item) throw browserError('SESSION_NOT_FOUND', `session ${sessionId} was not found`);
@@ -560,11 +830,11 @@ export class BrowserSessionManager extends EventEmitter {
     }
     item.closePromise = (async () => {
       item.session = { ...item.session, state: 'closing' };
-      const closed = await closeResources(item.context, item.browser);
+      const closed = await (item.failureClosePromise ?? this.#closeItemResources(item));
       item.browser = item.context = item.page = null;
       if (!closed) {
-        item.session = { ...item.session, state: 'failed', revision: item.session.revision + 1 };
-        throw browserError('BROWSER_CLOSE_FAILED', 'browser session could not be closed');
+        item.session = { ...item.session, state: 'cleanup_unverified', revision: item.session.revision + 1 };
+        throw browserError('BROWSER_CLOSE_FAILED', 'browser session shutdown could not be verified');
       }
       item.session = { ...item.session, state: 'closed', revision: item.session.revision + 1 };
     })();

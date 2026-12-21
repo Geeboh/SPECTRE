@@ -555,7 +555,7 @@ test('service approval-gates opaque browser clicks and replays idempotently', as
     const created = await create.json();
     const discover = await fetch(`${service.url}/v1/sessions/${created.session.session_id}/browser/controls/discover`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${operatorToken}` },
       body: JSON.stringify({ revision: created.session.revision }),
     });
     const discovery = await discover.json();
@@ -635,57 +635,6 @@ test('service approval-gates opaque browser clicks and replays idempotently', as
     await disabledService.stop();
     await service.stop();
     await new Promise(resolve => fixture.server.close(resolve));
-  }
-});
-test('service evicts old settled browser actions', async () => {
-  let browserCount = 0;
-  const browserSessionManager = {
-    async open() { return { session_id: `bs_${++browserCount}` }; },
-    async clickControl() {
-      return { url: 'http://127.0.0.1:3000/', origin: 'http://127.0.0.1:3000', title: 'fixture' };
-    },
-    async closeAll() {},
-  };
-  const service = await startService({ port: 0, browserSessionManager });
-  try {
-    const created = await fetch(`${service.url}/v1/sessions`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        project_id: 'settled-actions',
-        allowed_origins: ['http://127.0.0.1:3000'],
-        browser_open: { url: 'http://127.0.0.1:3000/' },
-      }),
-    });
-    assert.equal(created.status, 201);
-    const session = (await created.json()).session;
-    const route = `${service.url}/v1/sessions/${session.session_id}/browser/controls/test-control/click`;
-    let revision = session.revision;
-    let firstRequest;
-    for (let index = 0; index < 257; index++) {
-      const request = {
-        approval: { scope: 'browser.click', confirmed: true },
-        revision,
-        idempotency_key: `settled-${index}`,
-      };
-      if (index === 0) firstRequest = request;
-      const response = await fetch(route, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(request),
-      });
-      assert.equal(response.status, 200);
-      revision = (await response.json()).session.revision;
-    }
-    const evictedReplay = await fetch(route, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(firstRequest),
-    });
-    assert.equal(evictedReplay.status, 409);
-    assert.equal((await evictedReplay.json()).error.code, 'STALE_SESSION_REVISION');
-  } finally {
-    await service.stop();
   }
 });
 test('service persists failed state when browser origin is rejected', async () => {
@@ -989,6 +938,41 @@ test('service validates run profile and engine before queueing', async () => {
     }
   });
 });
+
+test('service evicts old settled browser actions', async () => {
+  let browserCount = 0;
+  const browserSessionManager = {
+    async open() { return { session_id: `bs_${++browserCount}` }; },
+    async clickControl() { return { url: 'http://127.0.0.1:3000/', origin: 'http://127.0.0.1:3000', title: 'fixture' }; },
+    async closeAll() {},
+  };
+  const service = await startService({ port: 0, browserSessionManager });
+  try {
+    const created = await fetch(`${service.url}/v1/sessions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ project_id: 'settled-actions', allowed_origins: ['http://127.0.0.1:3000'], browser_open: { url: 'http://127.0.0.1:3000/' } }),
+    });
+    assert.equal(created.status, 201);
+    const session = (await created.json()).session;
+    const route = `${service.url}/v1/sessions/${session.session_id}/browser/controls/test-control/click`;
+    let revision = session.revision;
+    let firstRequest;
+    for (let index = 0; index < 257; index++) {
+      const request = { approval: { scope: 'browser.click', confirmed: true }, revision, idempotency_key: `settled-${index}` };
+      if (index === 0) firstRequest = request;
+      const response = await fetch(route, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(request) });
+      assert.equal(response.status, 200);
+      revision = (await response.json()).session.revision;
+    }
+    const evictedReplay = await fetch(route, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(firstRequest) });
+    assert.equal(evictedReplay.status, 409);
+    assert.equal((await evictedReplay.json()).error.code, 'STALE_SESSION_REVISION');
+  } finally {
+    await service.stop();
+  }
+});
+
 test('service requires operator authorization for run and session creation', async () => {
   const operatorToken = 'service-operator-secret';
   const events = [];
@@ -1024,27 +1008,19 @@ test('service requires operator authorization for run and session creation', asy
   } finally {
     await service.stop();
   }
-
   const unconfigured = await startServiceRaw({ port: 0 });
   try {
-    const denied = await globalThis.fetch(`${unconfigured.url}/v1/sessions`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ project_id: 'must-authenticate' }),
-    });
+    const denied = await globalThis.fetch(`${unconfigured.url}/v1/sessions`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ project_id: 'must-authenticate' }) });
     assert.equal(denied.status, 401);
   } finally {
     await unconfigured.stop();
   }
 });
+
 test('service applies dashboard concurrency settings to queued work', async () => {
   const jobs = new JobManager({ maxQueued: 4, maxRunning: 1 });
   const started = [];
-  const jobExecutor = {
-    start(job) { started.push(job); },
-    cancel() {},
-    async stop() { return []; },
-  };
+  const jobExecutor = { start(job) { started.push(job); }, cancel() {}, async stop() { return []; } };
   const service = await startService({ port: 0, jobManager: jobs, jobExecutor });
   try {
     for (let index = 0; index < 2; index++) {
@@ -1056,13 +1032,13 @@ test('service applies dashboard concurrency settings to queued work', async () =
       assert.equal(response.status, 202);
     }
     assert.equal(started.length, 1);
-
     service.applySettings({ max_concurrent_jobs: 2, retention_days: 30 });
     assert.equal(started.length, 2);
   } finally {
     await service.stop();
   }
 });
+
 test('service does not schedule retention when listen fails', async () => {
   const blocker = http.createServer();
   await new Promise(resolve => blocker.listen(0, '127.0.0.1', resolve));
@@ -1073,14 +1049,10 @@ test('service does not schedule retention when listen fails', async () => {
     return { unref() {} };
   };
   try {
-    await assert.rejects(
-      startServiceRaw({ host: '127.0.0.1', port: blocker.address().port }),
-      { code: 'EADDRINUSE' },
-    );
+    await assert.rejects(startServiceRaw({ host: '127.0.0.1', port: blocker.address().port }), { code: 'EADDRINUSE' });
     assert.deepEqual(scheduledIntervals, []);
   } finally {
     globalThis.setInterval = originalSetInterval;
     await new Promise(resolve => blocker.close(resolve));
   }
 });
-

@@ -3,9 +3,10 @@ import { DatabaseSync } from 'node:sqlite';
 import { lstatSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
+import { inspectLifecycle, summarizeLifecycle } from './spectre-lifecycle.mjs';
 import { dashboardConfigPath, readDashboardConfig } from '../src/dashboard-auth.mjs';
 
-const VERSION = '3.0.0-preview.1';
+const VERSION = '3.0.0-rc.3';
 const HELP = `Usage: spectre status [--config PATH] [--data PATH] [--json]
 
 Read local SPECTRE configuration and database status without starting services.`;
@@ -83,10 +84,12 @@ async function main() {
   }
   const options = parseArgs(args);
   const [config, data] = await Promise.all([inspectConfig(options.config), inspectData(options.data)]);
+  const lifecycle = inspectLifecycle();
+  const lifecycleStatus = summarizeLifecycle(lifecycle);
   const status = config.present && data.present && !config.error && !data.error ? 'ok' : config.error || data.error ? 'degraded' : 'not_configured';
-  const result = { schema_version: '1.0', status, version: VERSION, config, data, service: { mode: 'not_started' } };
+  const result = { schema_version: '1.0', status, version: VERSION, config, data, lifecycle: { ...lifecycle, ...lifecycleStatus }, service: { mode: 'not_started' } };
   if (options.json) console.log(JSON.stringify(result));
-  else console.log(`SPECTRE ${status}; config=${config.present ? 'present' : 'missing'}; data=${data.present ? 'present' : 'missing'}; service=not_started`);
+  else console.log(`SPECTRE ${status}; config=${config.present ? 'present' : 'missing'}; data=${data.present ? 'present' : 'missing'}; lifecycle=${lifecycle.state}; service=not_started${lifecycleStatus.next_step ? `; next=${lifecycleStatus.next_step}` : ''}`);
 }
 
 await main();

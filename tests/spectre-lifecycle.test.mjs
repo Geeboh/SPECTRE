@@ -60,15 +60,20 @@ test('failed activation restores the prior plugin pointer', () => {
 test('keep-data uninstall retains data and purge needs exact confirmation', () => {
   const dir = mkdtempSync(join(tmpdir(), 'spectre-lifecycle-'));
   try {
-    const data = join(dir, 'state.db');
+    const home = join(dir, 'home');
+    const stateHome = join(dir, 'state');
+    const data = join(stateHome, 'spectre', 'state.db');
+    mkdirSync(home);
+    mkdirSync(join(stateHome, 'spectre'), { recursive: true });
+    const isolatedEnv = { HOME: home, XDG_STATE_HOME: stateHome, OMP_PROFILE: 'spectre-lifecycle-purge' };
     writeFileSync(data, 'state');
-    const kept = run(dir, ['uninstall', '--keep-data', '--data', data]);
+    const kept = run(dir, ['uninstall', '--keep-data'], isolatedEnv);
     assert.equal(kept.status, 0, kept.stderr);
     assert.equal(readFileSync(data, 'utf8'), 'state');
-    const rejected = run(dir, ['uninstall', '--purge-data', '--data', data, '--confirm', 'PURGE']);
+    const rejected = run(dir, ['uninstall', '--purge', '--confirm', 'PURGE'], isolatedEnv);
     assert.notEqual(rejected.status, 0);
     assert.equal(lstatSync(data).isFile(), true);
-    const purged = run(dir, ['uninstall', '--purge-data', '--data', data, '--confirm', 'PURGE SPECTRE DATA']);
+    const purged = run(dir, ['uninstall', '--purge', '--confirm', 'PURGE SPECTRE DATA'], isolatedEnv);
     assert.equal(purged.status, 0, purged.stderr);
     assert.equal(existsSync(data), false);
   } finally {

@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { backup as sqliteBackup, DatabaseSync } from 'node:sqlite';
 import { closeSync, fsyncSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
-
 const MAX_RECORD_BYTES = 64 * 1024;
 
 function required(value, field) {
@@ -104,6 +104,18 @@ function acquireRestoreLock(database) {
     }
   }
   throw new Error('destination database is locked or active');
+}
+export function acquireStateMigrationLock(file) {
+  const database = canonicalDatabasePath(file);
+  const lock = acquireRestoreLock(database);
+  try {
+    assertNoActiveStore(database);
+    for (const suffix of ['-wal', '-shm', '-journal']) if (lstatOrNull(`${database}${suffix}`)) throw new Error(`destination database has SQLite sidecars (${suffix})`);
+  } catch (error) {
+    rmSync(lock, { force: true });
+    throw error;
+  }
+  return () => rmSync(lock, { force: true });
 }
 
 function regularDatabaseFile(file, label) {
@@ -277,6 +289,9 @@ export class PersistentStore {
   #list;
   #records;
   constructor(file) {
+    const stateHome = process.env.XDG_STATE_HOME;
+    const lifecycleDirectory = join(stateHome && resolve(stateHome) === stateHome ? stateHome : join(homedir(), '.local', 'state'), 'spectre');
+    if (lstatOrNull(join(lifecycleDirectory, 'lifecycle-journal.json'))) throw new Error('SPECTRE lifecycle recovery is pending');
     this.#file = file;
     mkdirSync(dirname(file), { recursive: true });
     this.#lease = acquireStoreLease(file);

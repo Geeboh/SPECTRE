@@ -7,8 +7,10 @@ import { join, resolve } from 'node:path';
 
 const entrypoint = resolve(import.meta.dirname, '../bin/spectre-service.mjs');
 
-function start(args, env = process.env) {
-  const child = spawn(process.execPath, [entrypoint, ...args], { stdio: ['ignore', 'pipe', 'pipe'], env: { SPECTRE_OPERATOR_TOKEN: 'service-process-test-token', ...env } });
+function start(args, env) {
+  const childEnv = { ...process.env, ...env };
+  if (!env || !Object.hasOwn(env, 'SPECTRE_OPERATOR_TOKEN')) childEnv.SPECTRE_OPERATOR_TOKEN = 'service-process-test-token';
+  const child = spawn(process.execPath, [entrypoint, ...args], { stdio: ['ignore', 'pipe', 'pipe'], env: childEnv });
   let stderr = '';
   child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
   const ready = new Promise((resolveReady, reject) => {
@@ -35,7 +37,7 @@ function start(args, env = process.env) {
     child.once('error', reject);
   });
   const closed = new Promise(resolveClosed => child.once('close', (code, signal) => resolveClosed({ code, signal })));
-  return { child, ready, closed, stderr: () => stderr };
+  return { child, ready, closed };
 }
 
 test('M1 service process starts, serves health, and stops cleanly', async () => {
@@ -91,6 +93,7 @@ test('M1 service process accepts its operator token from the environment without
     await processHandle.closed;
   }
 });
+
 test('M1 service process refuses to start without an operator token', async () => {
   const processHandle = start(['--host', '127.0.0.1', '--port', '0'], { ...process.env, SPECTRE_OPERATOR_TOKEN: '' });
   await assert.rejects(processHandle.ready, /SPECTRE_OPERATOR_TOKEN is required/);

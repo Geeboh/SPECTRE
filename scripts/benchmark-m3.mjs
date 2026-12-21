@@ -169,7 +169,7 @@ async function fixtureServer() {
 }
 
 const environment = environmentManifest();
-const runner = resolve(import.meta.dirname, '../bin/pw-smart.mjs');
+const runner = resolve(import.meta.dirname, '../src/spectre-qa.mjs');
 const cliTrials = [];
 for (let index = 0; index < iterations; index++) {
   cliTrials.push(await trial(() => {
@@ -178,7 +178,7 @@ for (let index = 0; index < iterations; index++) {
       encoding: 'utf8',
       maxBuffer: 1024 * 1024,
     });
-    if (result.status !== 0 || !result.stdout.includes('v2.0.3')) {
+    if (result.status !== 0 || !result.stdout.includes('SPECTRE QA engine v3.0.0-rc.3')) {
       throw new Error(result.error?.message || `runner exited with ${result.status ?? result.signal ?? 'unknown status'}`);
     }
   }));

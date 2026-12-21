@@ -1,11 +1,17 @@
 import type { ExtensionAPI } from '@oh-my-pi/pi-coding-agent';
+import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
+import { constants } from 'node:fs';
+import { open, opendir, lstat } from 'node:fs/promises';
+import { request as httpRequest } from 'node:http';
+import { join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { dashboardConfigPath, promotionRuntimePaths, readDashboardConfig } from './dashboard-auth.mjs';
 
-const PLUGIN_VERSION = '3.0.0-preview.1';
-const RUNNER_VERSION = '2.0.3';
-const script = fileURLToPath(new URL('../bin/pw-smart.mjs', import.meta.url));
-const actions = ['version', 'doctor', 'setup', 'plan', 'run', 'debug'] as const;
+const PLUGIN_VERSION = '3.0.0-rc.3';
+const QA_ENGINE_VERSION = '3.0.0-rc.3';
+const script = fileURLToPath(new URL('./spectre-qa.mjs', import.meta.url));
+const actions = ['version', 'doctor', 'setup', 'plan', 'test', 'debug'] as const;
 const profiles = ['quick', 'smoke', 'affected', 'failed', 'matrix', 'full'] as const;
 const browsers = ['chromium', 'firefox', 'webkit', 'all'] as const;
 
@@ -60,68 +66,338 @@ function execute(cwd: string, args: string[], signal?: AbortSignal): Promise<{ c
   });
 }
 
+const workflowActions = ['create', 'get', 'add_candidate', 'start_candidate_work', 'complete_candidate', 'assign_reviewer', 'review', 'accept', 'cancel', 'propose_promotion'] as const;
+const MAX_WORKFLOW_RESPONSE_BYTES = 64 * 1024;
+
+async function readWorkflowResponse(response: Response): Promise<unknown> {
+  if (!response.body) throw new Error('workflow bridge returned an empty response');
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > MAX_WORKFLOW_RESPONSE_BYTES) {
+        await reader.cancel();
+        throw new Error('workflow bridge response exceeds 64 KiB');
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return JSON.parse(new TextDecoder().decode(Buffer.concat(chunks.map(chunk => Buffer.from(chunk)))));
+}
+
+const MAX_PROMOTION_BODY_BYTES = 64 * 1024;
+const MAX_WORKSPACE_FILES = 20_000;
+const MAX_WORKSPACE_BYTES = 128 * 1024 * 1024;
+const OMIT_WORKSPACE_DIRS = new Set(['.git', 'node_modules', '.runtime', 'coverage']);
+
+async function fingerprintWorkspace(root: string): Promise<string> {
+  const rootInfo = await lstat(root);
+  if (!rootInfo.isDirectory() || rootInfo.isSymbolicLink()) throw new Error('SPECTRE promotion requires a readable workspace directory');
+  const hash = createHash('sha256');
+  const buffer = Buffer.allocUnsafe(64 * 1024);
+  let totalBytes = 0;
+  let fileCount = 0;
+  let entryCount = 0;
+  const visit = async (directory: string): Promise<void> => {
+    const dir = await opendir(directory);
+    const entries: { name: string, isDirectory(): boolean }[] = [];
+    for await (const entry of dir) {
+      entryCount += 1;
+      if (entryCount > MAX_WORKSPACE_FILES * 2) throw new Error('SPECTRE promotion workspace exceeds fingerprint bounds');
+      entries.push(entry);
+    }
+    entries.sort((left, right) => left.name.localeCompare(right.name));
+    for (const entry of entries) {
+      if (entry.isDirectory() && OMIT_WORKSPACE_DIRS.has(entry.name)) continue;
+      const path = join(directory, entry.name);
+      const info = await lstat(path);
+      if (info.isSymbolicLink()) throw new Error('SPECTRE promotion cannot fingerprint symbolic links');
+      if (info.isDirectory()) {
+        await visit(path);
+        continue;
+      }
+      if (!info.isFile()) throw new Error('SPECTRE promotion cannot fingerprint special files');
+      fileCount += 1;
+      totalBytes += info.size;
+      if (fileCount > MAX_WORKSPACE_FILES || totalBytes > MAX_WORKSPACE_BYTES) throw new Error('SPECTRE promotion workspace exceeds fingerprint bounds');
+      const relativePath = relative(root, path).split(sep).join('/');
+      hash.update(relativePath).update('\0').update(String(info.size)).update('\0');
+      const handle = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+      try {
+        const opened = await handle.stat();
+        if (!opened.isFile() || opened.dev !== info.dev || opened.ino !== info.ino || opened.size !== info.size || opened.mtimeMs !== info.mtimeMs) throw new Error('SPECTRE promotion workspace changed during fingerprinting');
+        let position = 0;
+        while (true) {
+          const { bytesRead } = await handle.read(buffer, 0, buffer.length, position);
+          if (!bytesRead) break;
+          hash.update(buffer.subarray(0, bytesRead));
+          position += bytesRead;
+        }
+        const latest = await handle.stat();
+        if (latest.size !== opened.size || latest.mtimeMs !== opened.mtimeMs || position !== opened.size) throw new Error('SPECTRE promotion workspace changed during fingerprinting');
+      } finally {
+        await handle.close();
+      }
+    }
+  };
+  await visit(root);
+  return hash.digest('hex');
+}
+
+function requestPromotion(socketPath: string, endpoint: string, body: unknown, headers: Record<string, string>, signal?: AbortSignal): Promise<unknown> {
+  return new Promise((resolve, reject) => {
+    const request = httpRequest({ socketPath, path: endpoint, method: 'POST', headers: { ...headers, 'content-type': 'application/json' }, signal }, response => {
+      const chunks: Buffer[] = [];
+      let size = 0;
+      response.on('data', (chunk: Buffer) => {
+        size += chunk.length;
+        if (size > MAX_PROMOTION_BODY_BYTES) {
+          request.destroy(new Error('promotion IPC response exceeds 64 KiB'));
+          return;
+        }
+        chunks.push(chunk);
+      });
+      response.once('end', () => {
+        try {
+          const result = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { error?: { code?: string, message?: string } };
+          if ((response.statusCode ?? 500) < 200 || (response.statusCode ?? 500) >= 300) {
+            throw new Error(`SPECTRE promotion ${result.error?.code ?? response.statusCode}: ${result.error?.message ?? 'request failed'}`);
+          }
+          resolve(result);
+        } catch (error) {
+          reject(error);
+        }
+      });
+    });
+    request.once('error', reject);
+    request.setTimeout(10_000, () => request.destroy(new Error('promotion IPC request timed out')));
+    request.end(JSON.stringify(body));
+  });
+}
+
+async function executePromotion(params: Record<string, unknown>, signal: AbortSignal | undefined, agent: { kind?: string, id?: string }, cwd: string, dashboardHash: string) {
+  const paths = promotionRuntimePaths(dashboardConfigPath());
+  const directoryInfo = await lstat(paths.directory);
+  const socketInfo = await lstat(paths.socketPath);
+  if (!directoryInfo.isDirectory() || directoryInfo.isSymbolicLink() || directoryInfo.uid !== process.getuid() || (directoryInfo.mode & 0o077) ||
+      !socketInfo.isSocket() || socketInfo.isSymbolicLink() || socketInfo.uid !== process.getuid() || (socketInfo.mode & 0o077)) {
+    throw new Error('SPECTRE promotion IPC endpoint is not owner-only');
+  }
+  const headers = {
+    'x-spectre-dashboard-hash': dashboardHash,
+    'x-spectre-agent-id': agent.id ?? '',
+    'x-spectre-agent-kind': agent.kind ?? '',
+  };
+  const before = await fingerprintWorkspace(cwd);
+  const response = await requestPromotion(paths.socketPath, '/v1/promotion/manifest', {
+    workflow_id: params.workflow_id,
+    expected_candidate_revision: params.expected_candidate_revision,
+  }, headers, signal) as { workflow_revision: number, promotion_revision: number, manifest: { candidate_id: string, candidate_revision: number } };
+  const after = await fingerprintWorkspace(cwd);
+  if (before !== after) throw new Error('SPECTRE promotion canceled because workspace changed while reading the accepted CSS manifest');
+  if (signal?.aborted) throw new Error('SPECTRE promotion request canceled');
+  if (response.workflow_revision !== params.expected_workflow_revision ||
+      response.promotion_revision !== params.expected_promotion_revision ||
+      response.manifest.candidate_revision !== params.expected_candidate_revision ||
+      typeof response.manifest.candidate_id !== 'string') {
+    throw new Error('SPECTRE promotion revisions changed; inspect the accepted workflow again');
+  }
+  const finalFingerprint = await fingerprintWorkspace(cwd);
+  if (before !== after || after !== finalFingerprint) throw new Error('SPECTRE promotion canceled because workspace changed during proposal verification');
+  const manifestDigest = createHash('sha256').update(JSON.stringify(response.manifest)).digest('hex');
+  const proposal = await requestPromotion(paths.socketPath, '/v1/promotion/commit', {
+    workflow_id: params.workflow_id,
+    candidate_id: response.manifest.candidate_id,
+    expected_workflow_revision: params.expected_workflow_revision,
+    expected_promotion_revision: params.expected_promotion_revision,
+    expected_candidate_revision: params.expected_candidate_revision,
+    manifest_digest: manifestDigest,
+    fingerprint_before: before,
+    fingerprint_after: finalFingerprint,
+    idempotency_key: params.idempotency_key,
+  }, headers, signal);
+  return { proposal, manifest: response.manifest, fingerprint_scope: 'workspace regular-file bytes excluding .git, node_modules, .runtime, and coverage; symlinks and special files fail closed' };
+}
+
+function workflowCommand(params: Record<string, unknown>): Record<string, unknown> {
+  const { action } = params;
+  const fields: Record<string, string[]> = {
+    create: ['mode', 'session_id', 'baseline_revision'],
+    get: ['workflow_id'],
+    add_candidate: ['workflow_id', 'expected_revision', 'candidate_id'],
+    start_candidate_work: ['workflow_id', 'expected_revision'],
+    complete_candidate: ['workflow_id', 'expected_revision', 'candidate_id', 'evidence'],
+    assign_reviewer: ['workflow_id', 'expected_revision'],
+    review: ['workflow_id', 'expected_revision', 'decision', 'evidence', 'selected_candidate_id', 'candidate_ids'],
+    accept: ['workflow_id', 'expected_revision', 'selected_candidate_id'],
+    cancel: ['workflow_id', 'expected_revision'],
+  };
+  const allowed = fields[String(action)];
+  if (!allowed) throw new Error('unsupported workflow action');
+  const command: Record<string, unknown> = { action };
+  for (const field of allowed) if (params[field] !== undefined) command[field] = params[field];
+  return command;
+}
+
+async function executeWorkflow(params: Record<string, unknown>, signal: AbortSignal | undefined, ctx: { cwd: string, agent?: { kind?: string, id?: string } }) {
+  const agent = ctx.agent;
+  if (!agent || (agent.kind !== 'main' && agent.kind !== 'sub') || typeof agent.id !== 'string' ||
+      !agent.id.trim() || agent.id.length > 128 || /[\u0000-\u001f\u007f]/.test(agent.id)) {
+    throw new Error('SPECTRE Lab requires verified OMP agent identity');
+  }
+  const config = await readDashboardConfig(dashboardConfigPath());
+  if (!['127.0.0.1', '::1'].includes(config.bind.host) || !Number.isInteger(config.bind.port) || config.bind.port < 1) {
+    throw new Error('SPECTRE Lab requires a configured loopback dashboard');
+  }
+  const credential = config.credentials.find(item => item.enabled && item.role === 'operator');
+  if (!credential) throw new Error('SPECTRE Lab requires an enabled operator dashboard credential');
+  const action = String(params.action);
+  const mainActions: Record<string, true> = { create: true, get: true, start_candidate_work: true, accept: true, cancel: true, propose_promotion: true };
+  const subActions: Record<string, true> = { add_candidate: true, complete_candidate: true, assign_reviewer: true, review: true };
+  if ((mainActions[action] && agent.kind !== 'main') ||
+      (subActions[action] && agent.kind !== 'sub')) {
+    throw new Error(`SPECTRE Lab action '${action}' requires a ${mainActions[action] ? 'main' : 'sub'} agent`);
+  }
+  const authority = new AbortController();
+  const abort = () => authority.abort(signal?.reason);
+  signal?.addEventListener('abort', abort, { once: true });
+  if (signal?.aborted) abort();
+  try {
+    if (action === 'propose_promotion') {
+      if (typeof params.workflow_id !== 'string' || !Number.isSafeInteger(params.expected_workflow_revision) ||
+          !Number.isSafeInteger(params.expected_promotion_revision) || !Number.isSafeInteger(params.expected_candidate_revision) ||
+          typeof params.idempotency_key !== 'string') throw new Error('SPECTRE promotion requires workflow, candidate, promotion revisions and an idempotency key');
+      const result = await executePromotion(params, authority.signal, agent, ctx.cwd, credential.token_hash);
+      if (!result || typeof result !== 'object' || Array.isArray(result) ||
+          !('proposal' in result) || !('manifest' in result) || !('fingerprint_scope' in result) ||
+          !result.proposal || typeof result.proposal !== 'object' || Array.isArray(result.proposal) ||
+          !('workflow_id' in result.proposal) || typeof result.proposal.workflow_id !== 'string' ||
+          !('candidate_id' in result.proposal) || typeof result.proposal.candidate_id !== 'string' ||
+          !('state' in result.proposal) || typeof result.proposal.state !== 'string' ||
+          !('revision' in result.proposal) || typeof result.proposal.revision !== 'number' || !Number.isSafeInteger(result.proposal.revision) ||
+          typeof result.fingerprint_scope !== 'string') throw new Error('SPECTRE promotion returned an invalid proposal');
+      const proposal = {
+        workflow_id: result.proposal.workflow_id,
+        candidate_id: result.proposal.candidate_id,
+        state: result.proposal.state,
+        revision: result.proposal.revision,
+      };
+      return {
+        content: [{ type: 'text', text: JSON.stringify({ proposal, manifest: result.manifest, fingerprint_scope: result.fingerprint_scope }) }],
+        details: { action, promotionRevision: proposal.revision },
+      };
+    }
+    const command = workflowCommand(params);
+    const response = await fetch(`http://${config.bind.host.includes(':') ? `[${config.bind.host}]` : config.bind.host}:${config.bind.port}/v1/lab/workflows`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-spectre-dashboard-hash': credential.token_hash,
+        'x-spectre-agent-id': agent.id,
+        'x-spectre-agent-kind': agent.kind,
+      },
+      body: JSON.stringify(command),
+      signal: authority.signal,
+    });
+    const result = await readWorkflowResponse(response) as { error?: { message?: string, code?: string } };
+    if (!response.ok) {
+      const message = String(result?.error?.message ?? 'workflow request failed')
+        .replaceAll(credential.token_hash, '[redacted]')
+        .replace(/sha256:[0-9a-f]{64}/g, '[redacted]')
+        .slice(0, 256);
+      throw new Error(`SPECTRE Lab ${result?.error?.code ?? response.status}: ${message}`);
+    }
+    return { content: [{ type: 'text', text: JSON.stringify(result) }], details: { action: command.action } };
+  } catch (error) {
+    if (signal?.aborted) throw new Error('SPECTRE Lab request canceled');
+    throw error;
+  } finally {
+    signal?.removeEventListener('abort', abort);
+  }
+}
+
 export default function (pi: ExtensionAPI) {
   const z = pi.zod;
   pi.registerTool({
-    name: 'playwright_fast',
-    label: 'Playwright Fast QA',
-    description: 'Run or plan targeted Playwright QA in the current Node web project, or inspect captured debug console output. Use for UI changes, interactions, visual layout, responsive behavior, browser regressions. Plan first when cost uncertain. Runs Chromium by default; matrix across Chromium, Firefox and WebKit for release.',
+    name: 'spectre_lab',
+    label: 'SPECTRE Live Lab',
+    description: 'Operate the typed SPECTRE Live Lab workflow. Accepted CSS proposals use private owner-only IPC and hash the current OMP workspace; no caller path or manifest input is accepted.',
     approval: 'exec',
     parameters: z.object({
-      action: z.enum(actions).describe('plan is non-executing; run invokes actual tests; debug inspects the latest captured console output; setup installs project dependencies and browsers'),
-      profile: z.enum(profiles).optional(),
-      browser: z.enum(browsers).optional(),
-      workers: z.number().int().min(1).max(32).optional(),
-      base: z.string().optional().describe('Git comparison revision for impact analysis'),
-      lines: z.number().int().min(1).max(10000).optional().describe('Number of captured console lines to print for debug'),
-      dryRun: z.boolean().optional(),
-      withDeps: z.boolean().optional().describe('Explicit approval needed before OS package changes')
+      action: z.enum(workflowActions),
+      expected_workflow_revision: z.number().int().min(0).optional(),
+      expected_promotion_revision: z.number().int().min(0).optional(),
+      expected_candidate_revision: z.number().int().min(0).optional(),
+      idempotency_key: z.string().min(1).max(128).optional(),
+      mode: z.enum(['small', 'complex']).optional(),
+      session_id: z.string().min(1).max(256).optional(),
+      baseline_revision: z.number().int().min(0).optional(),
+      workflow_id: z.string().min(1).max(256).optional(),
+      expected_revision: z.number().int().min(0).optional(),
+      candidate_id: z.string().min(1).max(256).optional(),
+      evidence: z.string().min(1).max(8192).optional(),
+      decision: z.enum(['approve', 'request_changes']).optional(),
+      selected_candidate_id: z.string().min(1).max(256).optional(),
+      candidate_ids: z.array(z.string().min(1).max(256)).max(3).optional(),
     }),
     async execute(_id, params, signal, _onUpdate, ctx) {
-      // In-process identity check detects stale extension modules and never launches OMP, Node or an LLM.
-      if (params.action === 'version') {
-        return { content: [{ type: 'text', text: `Playwright Fast plugin v${PLUGIN_VERSION}; runnerVersion=v${RUNNER_VERSION}; extension=${fileURLToPath(import.meta.url)}; runnerPath=${script}; node=${nodeRuntime}` }], details: { pluginVersion: PLUGIN_VERSION, runnerVersion: RUNNER_VERSION } };
-      }
-      const args = runnerArgs(params.action, params);
-      const result = await execute(ctx.cwd, args, signal);
-      if (result.code !== 0) {
-        // OMP treats a thrown error as a failed tool. Merely returning an
-        // `Exit: 1` string can still display a green success checkmark.
-        throw new Error(`Playwright Fast QA '${params.action}' exited ${result.code}.\n${result.output}`);
-      }
-      return { content: [{ type: 'text', text: `Playwright Fast plugin v${PLUGIN_VERSION}\nExit: 0\n${result.output}` }], details: { exitCode: 0 } };
-    }
+      return executeWorkflow(params, signal, ctx);
+    },
   });
   pi.registerTool({
     name: 'spectre_manage',
     label: 'SPECTRE management',
-    description: 'Run bounded SPECTRE version, doctor, or test operations through the existing Playwright runner.',
+    description: 'Run SPECTRE QA version, doctor, setup, plan, test, or debug operations with bounded options.',
     approval: 'exec',
     parameters: z.object({
-      action: z.enum(['version', 'doctor', 'test']),
+      action: z.enum(actions),
       profile: z.enum(profiles).optional(),
       browser: z.enum(browsers).optional(),
       workers: z.number().int().min(1).max(32).optional(),
       base: z.string().optional(),
+      lines: z.number().int().min(1).max(10000).optional(),
       dryRun: z.boolean().optional(),
       withDeps: z.boolean().optional(),
     }),
     async execute(_id, params, signal, _onUpdate, ctx) {
+      if (params.action === 'version') return { content: [{ type: 'text', text: `SPECTRE ${PLUGIN_VERSION}; QA engine v${QA_ENGINE_VERSION}; extension=${fileURLToPath(import.meta.url)}; runnerPath=${script}; node=${nodeRuntime}` }], details: { pluginVersion: PLUGIN_VERSION, qaEngineVersion: QA_ENGINE_VERSION } };
       const result = await execute(ctx.cwd, runnerArgs(params.action, params), signal);
-      if (result.code !== 0) throw new Error(`SPECTRE '${params.action}' exited ${result.code}.\n${result.output}`);
+      if (result.code !== 0) throw new Error(`SPECTRE QA '${params.action}' exited ${result.code}.\n${result.output}`);
       return { content: [{ type: 'text', text: result.output }], details: { exitCode: 0, operation: params.action } };
     }
   });
-  pi.registerCommand('pw-fast', {
-    description: 'Playwright fast QA: /pw-fast [version|doctor|setup|plan|run|debug] [--profile quick|affected|matrix] ...',
+  pi.registerCommand('spectre', {
+    description: 'SPECTRE commands: /spectre [doctor|plan|setup|test|debug|lab] ...',
     handler: async (input, ctx) => {
-      // Command dispatches a reproducible QA workflow through the agent; it does not silently execute shell code.
-      const safe = input.trim() || 'plan --profile affected';
-      if (safe === 'version') {
-        ctx.ui.notify(`Playwright Fast plugin v${PLUGIN_VERSION}; runner v${RUNNER_VERSION}; loaded from ${fileURLToPath(import.meta.url)}`, 'info');
+      const request = input.trim() || 'lab';
+      const [action = 'lab', ...rest] = request.split(/\s+/);
+      if (action === 'lab') {
+        const workflow = rest.join(' ');
+        pi.sendMessage({
+          customType: 'spectre-lab-request',
+          content: `Use spectre_lab for this typed workflow request: ${workflow || 'inspect the current workflow'}. Work in ${ctx.cwd}.`,
+          display: true,
+          attribution: 'user',
+        });
         return;
       }
-      pi.sendMessage({ customType: 'playwright-fast-request', content: `Use playwright_fast to perform: ${safe}. Work in ${ctx.cwd}. Report measured results; do not claim success on skipped runs.`, display: true, attribution: 'user' });
-    }
+      const qaActions: readonly string[] = actions;
+      if (!qaActions.includes(action)) {
+        ctx.ui.notify('Use /spectre doctor|plan|setup|test|debug or /spectre lab.', 'info');
+        return;
+      }
+      pi.sendMessage({
+        customType: 'spectre-manage-request',
+        content: `Use spectre_manage to perform: ${request}. Work in ${ctx.cwd}. Report measured results and do not claim success on skipped runs.`,
+        display: true,
+        attribution: 'user',
+      });
+    },
   });
 }

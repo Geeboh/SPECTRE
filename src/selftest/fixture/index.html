@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SPECTRE Live Lab fixture</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <main class="lab" aria-labelledby="heading">
+    <header class="masthead"><span class="eyebrow">SPECTRE LIVE LAB FIXTURE</span><h1 id="heading">A sign worth reading</h1></header>
+    <section class="stage" aria-label="Design target">
+      <article class="sign" data-testid="design-target" tabindex="0">
+        <span class="sign__mark" aria-hidden="true">L</span>
+        <div><p class="sign__eyebrow">WELCOME TO</p><h2>LIMEN</h2><p class="sign__copy">The light remains. The room remembers.</p></div>
+      </article>
+      <aside id="motion" class="inspector" aria-label="Fixture states">
+        <p><strong>Viewport</strong> <output data-testid="viewport">desktop</output></p>
+        <p><strong>Animation</strong> <output data-testid="animation-state">ready</output></p>
+        <a href="/error" aria-label="Open intentional error state">Error state</a>
+      </aside>
+    </section>
+    <footer><p>Stable local target for CSS experiments, inspection, review, and promotion.</p></footer>
+  </main>
+  <script>
+    const viewport = document.querySelector('[data-testid="viewport"]');
+    const updateViewport = () => { viewport.value = innerWidth <= 600 ? 'mobile' : innerWidth <= 960 ? 'tablet' : 'desktop'; };
+    const animation = document.querySelector('[data-testid="animation-state"]');
+    const updateAnimation = () => { animation.value = matchMedia('(prefers-reduced-motion: reduce)').matches ? 'reduced' : 'ready'; };
+    addEventListener('resize', updateViewport);
+    matchMedia('(prefers-reduced-motion: reduce)').addEventListener('change', updateAnimation);
+    updateViewport();
+    updateAnimation();
+    addEventListener('error', () => { document.documentElement.dataset.pageError = 'true'; });
+  </script>
+</body>
+</html>

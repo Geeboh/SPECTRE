@@ -1,10 +1,12 @@
 import http from 'node:http';
 import https from 'node:https';
+import { chmod, lstat, mkdir, unlink } from 'node:fs/promises';
 import { randomBytes } from 'node:crypto';
 import { networkInterfaces } from 'node:os';
-import { credentialForDashboardToken, isAllowedDashboardHost, isPrivateIpv4, validateDashboardCredentials } from './dashboard-auth.mjs';
+import { credentialForDashboardHash, credentialForDashboardToken, isAllowedDashboardHost, isPrivateIpv4, validateDashboardCredentials } from './dashboard-auth.mjs';
 import { DASHBOARD_HTML } from './dashboard-ui.mjs';
 
+const MAX_LAB_BODY_BYTES = 64 * 1024;
 const DEFAULT_PORT = 4173;
 
 export function discoverLanHost() {
@@ -20,10 +22,207 @@ function json(res, status, body) {
   res.writeHead(status, { 'cache-control': 'no-store', 'content-type': 'application/json; charset=utf-8', 'content-length': Buffer.byteLength(payload) });
   res.end(payload);
 }
+function readJsonBody(req) {
+  return new Promise((resolve, reject) => {
+    let bytes = 0;
+    let oversized = false;
+    const chunks = [];
+    req.on('data', chunk => {
+      bytes += chunk.length;
+      if (bytes > MAX_LAB_BODY_BYTES) {
+        oversized = true;
+        chunks.length = 0;
+      } else if (!oversized) {
+        chunks.push(chunk);
+      }
+    });
+    req.once('aborted', () => reject(Object.assign(new Error('request body was aborted'), { code: 'REQUEST_ABORTED' })));
+    req.once('error', reject);
+    req.once('end', () => {
+      if (oversized) return reject(Object.assign(new Error('request body exceeds 64 KiB'), { code: 'BODY_TOO_LARGE' }));
+      if (!/^application\/json(?:\s*;|$)/i.test(req.headers['content-type'] ?? '')) return reject(Object.assign(new Error('content type must be application/json'), { code: 'INVALID_INPUT' }));
+      try {
+        const value = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('request body must be a JSON object');
+        resolve(value);
+      } catch (error) {
+        reject(Object.assign(new Error(error.message), { code: 'INVALID_INPUT' }));
+      }
+    });
+  });
+}
+function workflowErrorStatus(error) {
+  if (error.code === 'BODY_TOO_LARGE' || error.code === 'RESPONSE_TOO_LARGE') return error.code === 'BODY_TOO_LARGE' ? 413 : 502;
+  if (error.code === 'PERMISSION_DENIED') return 403;
+  if (error.code === 'INVALID_INPUT') return 400;
+  if (['WORKFLOW_NOT_FOUND', 'CANDIDATE_NOT_FOUND', 'SESSION_NOT_FOUND'].includes(error.code)) return 404;
+  if (['BROWSER_SESSION_UNAVAILABLE', 'STALE_WORKFLOW_REVISION', 'STALE_PROMOTION_REVISION', 'STALE_CANDIDATE_REVISION', 'IDEMPOTENCY_KEY_CONFLICT', 'WORKSPACE_DRIFT', 'WORKFLOW_NOT_ACCEPTED', 'WORKFLOW_CONFLICT', 'WORKFLOW_EXISTS', 'WORKFLOW_TERMINAL', 'INVALID_WORKFLOW_TRANSITION', 'CANDIDATE_CONFLICT', 'CANDIDATE_LIMIT', 'CANDIDATE_EXISTS', 'CANDIDATES_REQUIRED', 'REVIEWER_NOT_INDEPENDENT', 'REVIEWER_ALREADY_ASSIGNED', 'INVALID_CANDIDATE', 'REPAIR_LIMIT', 'REVIEWER_GATE_REQUIRED', 'CANDIDATE_SELECTION_MISMATCH', 'STALE_SESSION_REVISION'].includes(error.code)) return 409;
+  return 500;
+}
+function isLoopbackAddress(address) {
+  return address === '::1' || address?.startsWith('127.') || address?.startsWith('::ffff:127.');
+}
+const workflowFields = {
+  create: ['mode', 'session_id', 'baseline_revision'],
+  add_candidate: ['workflow_id', 'expected_revision', 'candidate_id'],
+  start_candidate_work: ['workflow_id', 'expected_revision'],
+  complete_candidate: ['workflow_id', 'expected_revision', 'candidate_id', 'evidence'],
+  review: ['workflow_id', 'expected_revision', 'decision', 'evidence', 'selected_candidate_id', 'candidate_ids'],
+  assign_reviewer: ['workflow_id', 'expected_revision'],
+  accept: ['workflow_id', 'expected_revision', 'selected_candidate_id'],
+  cancel: ['workflow_id', 'expected_revision'],
+  get: ['workflow_id'],
+};
+const workflowRoles = {
+  create: 'main', add_candidate: 'sub', start_candidate_work: 'main',
+  complete_candidate: 'sub', assign_reviewer: 'sub', review: 'sub',
+  accept: 'main', cancel: 'main', get: 'main',
+};
+function labErrorStatus(error) {
+  if (error.code === 'BODY_TOO_LARGE') return 413;
+  if (error.code === 'PERMISSION_DENIED') return 403;
+  if (error.code === 'CANDIDATE_NOT_FOUND') return 404;
+  if (error.code === 'INVALID_INPUT') return 400;
+  if (['STALE_SESSION_REVISION', 'STALE_CANDIDATE_REVISION', 'STALE_DOCUMENT_GENERATION', 'CANDIDATE_CONFLICT', 'NO_HISTORY', 'IDEMPOTENCY_KEY_CONFLICT', 'BROWSER_SESSION_UNAVAILABLE', 'PINNED_VIEWPORT'].includes(error.code)) return 409;
+  if (['BROWSER_DISCONNECTED', 'BROWSER_ACTION_FAILED', 'RESPONSE_TOO_LARGE'].includes(error.code)) return 502;
+  return 500;
+}
 
 function closeServer(server) {
   if (!server.listening) return Promise.resolve();
   return new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+}
+
+async function startPromotionIpc({ directory, socketPath, credentials, liveLab }) {
+  if (!directory || !socketPath || !liveLab?.promotion || typeof liveLab.promotion.manifest !== 'function' ||
+      typeof liveLab.promotion.propose !== 'function' || typeof process.getuid !== 'function') {
+    throw new Error('promotion IPC configuration is unavailable');
+  }
+  const socketName = socketPath.slice(directory.length + 1);
+  if (socketPath.slice(0, directory.length + 1) !== `${directory}/` || !socketName || socketName.includes('/') || socketName === '.' || socketName === '..') {
+    throw new Error('promotion socket must be a direct child of its runtime directory');
+  }
+  try {
+    await mkdir(directory, { mode: 0o700 });
+  } catch (error) {
+    if (error.code !== 'EEXIST') throw error;
+  }
+  const directoryInfo = await lstat(directory);
+  if (!directoryInfo.isDirectory() || directoryInfo.isSymbolicLink() || directoryInfo.uid !== process.getuid() || (directoryInfo.mode & 0o077)) {
+    throw new Error('promotion runtime directory must be an owner-only directory owned by this user');
+  }
+  try {
+    await lstat(socketPath);
+    throw new Error('promotion socket path is already occupied');
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
+  const server = http.createServer((req, res) => {
+    const reply = (status, payload) => {
+      const body = JSON.stringify(payload);
+      if (Buffer.byteLength(body) > MAX_LAB_BODY_BYTES) return json(res, 502, { error: { code: 'RESPONSE_TOO_LARGE', message: 'promotion response exceeds 64 KiB' } });
+      res.writeHead(status, { 'cache-control': 'no-store', 'content-type': 'application/json; charset=utf-8', 'content-length': Buffer.byteLength(body) });
+      res.end(body);
+    };
+    if (req.method !== 'POST' || !['/v1/promotion/manifest', '/v1/promotion/commit'].includes(new URL(req.url ?? '/', 'http://localhost').pathname)) {
+      return reply(404, { error: { code: 'NOT_FOUND', message: 'promotion IPC route not found' } });
+    }
+    const credential = credentialForDashboardHash(credentials, req.headers['x-spectre-dashboard-hash']);
+    const agentId = req.headers['x-spectre-agent-id'];
+    const agentKind = req.headers['x-spectre-agent-kind'];
+    if (!credential || credential.role !== 'operator' || typeof agentId !== 'string' ||
+        !agentId.trim() || agentId.length > 128 || /[\u0000-\u001f\u007f]/.test(agentId) || agentKind !== 'main') {
+      return reply(403, { error: { code: 'PERMISSION_DENIED', message: 'authorized main-agent operator required' } });
+    }
+    const controller = new AbortController();
+    const cancel = () => { if (!res.writableEnded) controller.abort(); };
+    req.once('aborted', cancel);
+    res.once('close', cancel);
+    void readJsonBody(req).then(command => {
+      const actor = { credential_id: credential.credential_id, role: credential.role, agent_id: agentId, agent_kind: agentKind };
+      if (controller.signal.aborted) throw Object.assign(new Error('promotion request canceled'), { code: 'REQUEST_CANCELLED' });
+      if (req.url === '/v1/promotion/manifest') {
+        if (Object.keys(command).some(key => !['workflow_id', 'expected_candidate_revision'].includes(key)) ||
+            typeof command.workflow_id !== 'string' || !Number.isSafeInteger(command.expected_candidate_revision) || command.expected_candidate_revision < 0) {
+          throw Object.assign(new Error('invalid manifest request'), { code: 'INVALID_INPUT' });
+        }
+        return liveLab.promotion.manifest(command.workflow_id, command.expected_candidate_revision, actor);
+      }
+      const fields = ['workflow_id', 'candidate_id', 'expected_workflow_revision', 'expected_promotion_revision', 'expected_candidate_revision', 'manifest_digest', 'fingerprint_before', 'fingerprint_after', 'idempotency_key'];
+      if (Object.keys(command).some(key => !fields.includes(key)) || fields.some(key => !Object.hasOwn(command, key)) ||
+          !['workflow_id', 'candidate_id', 'idempotency_key'].every(key => typeof command[key] === 'string' && command[key].length <= 128) ||
+          !['expected_workflow_revision', 'expected_promotion_revision', 'expected_candidate_revision'].every(key => Number.isSafeInteger(command[key]) && command[key] >= 0) ||
+          !/^[a-f0-9]{64}$/.test(command.manifest_digest) ||
+          !/^[a-f0-9]{64}$/.test(command.fingerprint_before) || !/^[a-f0-9]{64}$/.test(command.fingerprint_after)) {
+        throw Object.assign(new Error('invalid promotion commit'), { code: 'INVALID_INPUT' });
+      }
+      if (command.fingerprint_before !== command.fingerprint_after) {
+        throw Object.assign(new Error('workspace fingerprints differ'), { code: 'WORKSPACE_DRIFT' });
+      }
+      return liveLab.promotion.propose({
+        workflow_id: command.workflow_id,
+        candidate_id: command.candidate_id,
+        expected_workflow_revision: command.expected_workflow_revision,
+        expected_promotion_revision: command.expected_promotion_revision,
+        expected_candidate_revision: command.expected_candidate_revision,
+        manifest_digest: command.manifest_digest,
+        fingerprint_before: command.fingerprint_before,
+        fingerprint_after: command.fingerprint_after,
+        idempotency_key: command.idempotency_key,
+      }, actor, controller.signal);
+    }).then(result => {
+      if (!controller.signal.aborted && !res.destroyed) reply(200, result);
+    }).catch(error => {
+      if (!controller.signal.aborted && !res.destroyed) reply(workflowErrorStatus(error), { error: { code: error.code ?? 'INTERNAL_ERROR', message: String(error.message).slice(0, 256) } });
+    });
+  });
+  await new Promise((resolve, reject) => {
+    const onError = error => { server.off('listening', onListening); reject(error); };
+    const onListening = () => { server.off('error', onError); resolve(); };
+    server.once('error', onError);
+    server.listen(socketPath, onListening);
+  });
+  let ownedIdentity;
+  try {
+    const boundInfo = await lstat(socketPath);
+    if (!boundInfo.isSocket() || boundInfo.uid !== process.getuid()) throw new Error('promotion socket ownership is unsafe');
+    ownedIdentity = { dev: boundInfo.dev, ino: boundInfo.ino };
+    await chmod(socketPath, 0o600);
+    const socketInfo = await lstat(socketPath);
+    if (!socketInfo.isSocket() || socketInfo.uid !== process.getuid() || (socketInfo.mode & 0o077) ||
+        socketInfo.dev !== ownedIdentity.dev || socketInfo.ino !== ownedIdentity.ino) throw new Error('promotion socket permissions are unsafe');
+    return {
+      server,
+      stop: async () => {
+        await closeServer(server);
+        try {
+          const current = await lstat(socketPath);
+          if (current.isSocket() && current.uid === process.getuid() && current.dev === ownedIdentity.dev && current.ino === ownedIdentity.ino) await unlink(socketPath);
+        } catch (error) {
+          if (error.code !== 'ENOENT') throw error;
+        }
+      },
+    };
+  } catch (error) {
+    await closeServer(server).catch(() => {});
+    if (ownedIdentity) {
+      try {
+        const current = await lstat(socketPath);
+        if (current.isSocket() && current.uid === process.getuid() && current.dev === ownedIdentity.dev && current.ino === ownedIdentity.ino) await unlink(socketPath);
+      } catch {}
+    }
+    throw error;
+  }
+}
+function previewErrorStatus(error) {
+  if (error.code === 'PERMISSION_DENIED' || error.code === 'APPROVAL_REQUIRED') return 403;
+  if (error.code === 'SESSION_NOT_FOUND') return 404;
+  if (error.code === 'ACTION_TIMEOUT') return 504;
+  if (error.code === 'CANDIDATE_NOT_FOUND') return 404;
+  if (['BROWSER_DISCONNECTED', 'BROWSER_ACTION_FAILED', 'RESPONSE_TOO_LARGE'].includes(error.code)) return 502;
+  if (['INVALID_INPUT'].includes(error.code)) return 400;
+  if (['BROWSER_SESSION_UNAVAILABLE', 'PREVIEW_CAPTURE_IN_PROGRESS', 'REQUEST_ABORTED', 'SESSION_BUSY', 'SESSION_CLOSED', 'STALE_SESSION_REVISION', 'STALE_DOCUMENT_GENERATION'].includes(error.code)) return 409;
+  return 500;
 }
 
 function principalFor(req, credentials) {
@@ -40,12 +239,13 @@ function validateDashboardTls(tls) {
   }
 }
 
-export async function startDashboard({ host = '127.0.0.1', port = DEFAULT_PORT, credentials, overview, sessionManager, jobManager, store, sessions, runs, evidence, settings = {}, onSettingsChange, tls } = {}) {
+export async function startDashboard({ host = '127.0.0.1', port = DEFAULT_PORT, credentials, overview, sessionManager, jobManager, store, sessions, runs, evidence, settings = {}, onSettingsChange, livePreview, liveLab, lifecycle, tls, promotionRuntimePaths } = {}) {
   if (!isAllowedDashboardHost(host)) throw new Error('dashboard host must be loopback or a private IPv4 interface');
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('dashboard port must be an integer from 0 to 65535');
   validateDashboardCredentials(credentials);
-  validateDashboardTls(tls);
+  if (!isLoopbackAddress(host) && tls === undefined) throw new Error('dashboard TLS is required for non-loopback binds');
   if (onSettingsChange !== undefined && typeof onSettingsChange !== 'function') throw new Error('onSettingsChange must be a function');
+  if (lifecycle !== undefined && typeof lifecycle !== 'function') throw new Error('lifecycle must be a function');
   const overviewProvider = overview ?? (() => ({ sessions: store ? store.list('session') : sessions ? sessions() : sessionManager?.list() ?? [], jobs: store ? store.list('job') : runs ? runs() : jobManager?.list() ?? [] }));
   const sessionProvider = sessions ?? (() => store ? store.list('session') : sessionManager?.list() ?? []);
   const runProvider = runs ?? (() => store ? store.list('job') : jobManager?.list() ?? []);
@@ -72,6 +272,57 @@ export async function startDashboard({ host = '127.0.0.1', port = DEFAULT_PORT, 
       return json(res, 403, { schema_version: '1.0', error: { code: 'ORIGIN_FORBIDDEN', message: 'origin does not match dashboard origin' }, truncated: false });
     }
     const pathname = new URL(req.url ?? '/', requestUrl).pathname;
+    if (pathname === '/v1/lab/workflows') {
+      if (req.method !== 'POST') {
+        res.setHeader('allow', 'POST');
+        return json(res, 405, { schema_version: '1.0', error: { code: 'METHOD_NOT_ALLOWED', message: 'workflow bridge accepts POST' }, truncated: false });
+      }
+      if (!['127.0.0.1', '::1'].includes(host) || !isLoopbackAddress(req.socket.remoteAddress)) {
+        return json(res, 403, { schema_version: '1.0', error: { code: 'LOOPBACK_REQUIRED', message: 'workflow bridge requires a loopback dashboard' }, truncated: false });
+      }
+      const hash = req.headers['x-spectre-dashboard-hash'];
+      const credential = credentialForDashboardHash(credentials, hash);
+      const agentId = req.headers['x-spectre-agent-id'];
+      const agentKind = req.headers['x-spectre-agent-kind'];
+      if (!credential || credential.role !== 'operator') {
+        return json(res, 401, { schema_version: '1.0', error: { code: 'AUTH_REQUIRED', message: 'operator workflow credential required' }, truncated: false });
+      }
+      if (typeof agentId !== 'string' || agentId.length > 128 || !agentId.trim() || /[\u0000-\u001f\u007f]/.test(agentId) || !['main', 'sub'].includes(agentKind)) {
+        return json(res, 400, { schema_version: '1.0', error: { code: 'INVALID_AGENT', message: 'valid trusted agent headers required' }, truncated: false });
+      }
+      if (!liveLab?.workflow || typeof liveLab.workflow.execute !== 'function') {
+        return json(res, 503, { schema_version: '1.0', error: { code: 'LIVE_LAB_UNAVAILABLE', message: 'workflow bridge is unavailable' }, truncated: false });
+      }
+      const controller = new AbortController();
+      const cancel = () => controller.abort();
+      req.once('aborted', cancel);
+      res.once('close', () => { cancel(); req.socket.off('close', cancel); });
+      req.socket.once('close', cancel);
+      void readJsonBody(req).then(command => {
+        if (!Object.hasOwn(workflowFields, command.action)) throw Object.assign(new Error('unsupported workflow action'), { code: 'INVALID_INPUT' });
+        if (Object.keys(command).some(key => !['action', ...workflowFields[command.action]].includes(key))) {
+          throw Object.assign(new Error('unsupported workflow command field'), { code: 'INVALID_INPUT' });
+        }
+        const requiredRole = workflowRoles[command.action];
+        if (requiredRole !== 'any' && requiredRole !== agentKind) {
+          throw Object.assign(new Error(`${requiredRole} agent required for workflow action`), { code: 'PERMISSION_DENIED' });
+        }
+        const actor = { credential_id: credential.credential_id, role: credential.role, agent_id: agentId, agent_kind: agentKind };
+        if (controller.signal.aborted) throw Object.assign(new Error('workflow request canceled'), { code: 'REQUEST_CANCELLED' });
+        return liveLab.workflow.execute(command, actor, controller.signal);
+      }).then(result => {
+        if (controller.signal.aborted || res.destroyed || res.writableEnded) return;
+        const payload = JSON.stringify(result);
+        if (Buffer.byteLength(payload) > MAX_LAB_BODY_BYTES) return json(res, 502, { schema_version: '1.0', error: { code: 'RESPONSE_TOO_LARGE', message: 'workflow response exceeds 64 KiB' }, truncated: false });
+        res.writeHead(200, { 'cache-control': 'no-store', 'content-type': 'application/json; charset=utf-8', 'content-length': Buffer.byteLength(payload) });
+        res.end(payload);
+      }).catch(error => {
+        if (controller.signal.aborted || res.destroyed || res.writableEnded) return;
+        const message = String(error.message).replaceAll(hash, '[redacted]').replace(/sha256:[0-9a-f]{64}/g, '[redacted]').slice(0, 256);
+        json(res, workflowErrorStatus(error), { schema_version: '1.0', error: { code: error.code ?? 'INTERNAL_ERROR', message }, truncated: false });
+      });
+      return;
+    }
     const principal = pathname === '/' ? null : principalFor(req, credentials);
     if (pathname !== '/' && !principal) {
       res.writeHead(401, { 'cache-control': 'no-store', 'content-type': 'application/json; charset=utf-8', 'www-authenticate': 'Bearer' });
@@ -79,7 +330,7 @@ export async function startDashboard({ host = '127.0.0.1', port = DEFAULT_PORT, 
     }
     if (pathname === '/') {
       const dashboardHtml = DASHBOARD_HTML.replaceAll('__SPECTRE_NONCE__', uiNonce);
-      res.writeHead(200, { 'cache-control': 'no-store', 'content-type': 'text/html; charset=utf-8', 'content-security-policy': `default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${uiNonce}'; connect-src 'self'`, 'content-length': Buffer.byteLength(dashboardHtml) });
+      res.writeHead(200, { 'cache-control': 'no-store', 'content-type': 'text/html; charset=utf-8', 'content-security-policy': `default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${uiNonce}'; connect-src 'self'; img-src blob:`, 'content-length': Buffer.byteLength(dashboardHtml) });
       return res.end(dashboardHtml);
     }
     if (pathname === '/v1/me') return json(res, 200, { schema_version: '1.0', ...principal });
@@ -89,10 +340,135 @@ export async function startDashboard({ host = '127.0.0.1', port = DEFAULT_PORT, 
       const jobs = Array.isArray(snapshot.jobs) ? snapshot.jobs.slice(0, 64).map(job => ({ job_id: job.job_id, state: job.state, revision: job.revision })) : [];
       return json(res, 200, { schema_version: '1.0', sessions, jobs, truncated: (snapshot.sessions?.length ?? 0) > 64 || (snapshot.jobs?.length ?? 0) > 64 });
     }
+    if (pathname === '/v1/lifecycle' || pathname === '/v1/lifecycle/diagnostics') {
+      if (req.method !== 'GET') {
+        res.setHeader('allow', 'GET');
+        return json(res, 405, { schema_version: '1.0', error: { code: 'METHOD_NOT_ALLOWED', message: 'lifecycle status accepts GET' }, truncated: false });
+      }
+      if (!['operator', 'administrator'].includes(principal.role)) {
+        return json(res, 403, { schema_version: '1.0', error: { code: 'PERMISSION_DENIED', message: 'operator authorization required' }, truncated: false });
+      }
+      if (typeof lifecycle !== 'function') return json(res, 503, { schema_version: '1.0', error: { code: 'LIFECYCLE_UNAVAILABLE', message: 'lifecycle inspection is unavailable' }, truncated: false });
+      void Promise.resolve().then(() => lifecycle()).then(snapshot => {
+        const body = pathname.endsWith('/diagnostics')
+          ? { schema_version: '1.0', ...snapshot.diagnostics }
+          : {
+            ...snapshot,
+            active_sessions: (overviewProvider()?.sessions ?? []).slice(0, 64).map(({ session_id, state, revision }) => ({ session_id, state, revision })),
+            active_jobs: (overviewProvider()?.jobs ?? []).slice(0, 64).map(({ job_id, state, revision }) => ({ job_id, state, revision })),
+          };
+        const payload = JSON.stringify(body);
+        if (Buffer.byteLength(payload) > 1024 * 1024) return json(res, 413, { schema_version: '1.0', error: { code: 'RESPONSE_TOO_LARGE', message: 'lifecycle response exceeds 1 MiB' }, truncated: false });
+        if (pathname.endsWith('/diagnostics')) {
+          res.writeHead(200, { 'cache-control': 'no-store', 'content-type': 'application/json; charset=utf-8', 'content-disposition': 'attachment; filename=\"spectre-diagnostics.json\"', 'content-length': Buffer.byteLength(payload) });
+          res.end(payload);
+          return;
+        }
+        return json(res, 200, body);
+      }).catch(() => {
+        if (!res.destroyed && !res.writableEnded) json(res, 503, { schema_version: '1.0', error: { code: 'LIFECYCLE_UNAVAILABLE', message: 'lifecycle inspection failed' }, truncated: false });
+      });
+      return;
+    }
+    const previewMatch = pathname.match(/^\/v1\/sessions\/([^/]+)\/live-preview(\/(?:frame|selection))?$/);
+    if (previewMatch) {
+      const action = previewMatch[2] ?? '';
+      const frame = action === '/frame';
+      const selection = action === '/selection';
+      const sessionId = decodeURIComponent(previewMatch[1]);
+      if ((frame || selection) ? req.method !== 'GET' : !['PUT', 'DELETE'].includes(req.method)) {
+        res.setHeader('allow', (frame || selection) ? 'GET' : 'PUT, DELETE');
+        return json(res, 405, { schema_version: '1.0', error: { code: 'METHOD_NOT_ALLOWED', message: 'unsupported live preview method' }, truncated: false });
+      }
+      if (req.headers.origin !== undefined && req.headers.origin !== requestUrl.origin) {
+        return json(res, 403, { schema_version: '1.0', error: { code: 'ORIGIN_FORBIDDEN', message: 'origin does not match dashboard origin' }, truncated: false });
+      }
+      if (!livePreview) return json(res, 503, { schema_version: '1.0', error: { code: 'LIVE_PREVIEW_UNAVAILABLE', message: 'live preview is unavailable' }, truncated: false });
+      const identity = { sessionId, credentialId: principal.credential_id, role: principal.role };
+      if (selection) {
+        const selector = new URL(req.url ?? '/', requestUrl).searchParams.get('selector');
+        if (!selector || selector.length > 256) return json(res, 400, { schema_version: '1.0', error: { code: 'INVALID_INPUT', message: 'target selector must be 1 to 256 characters' }, truncated: false });
+        if (typeof livePreview.select !== 'function') return json(res, 503, { schema_version: '1.0', error: { code: 'LIVE_PREVIEW_UNAVAILABLE', message: 'target selection is unavailable' }, truncated: false });
+        void livePreview.select({ ...identity, selector }).then(result => json(res, 200, { schema_version: '1.0', ...result, truncated: false })).catch(error => {
+          if (!res.destroyed && !res.writableEnded) json(res, previewErrorStatus(error), { schema_version: '1.0', error: { code: error.code ?? 'INTERNAL_ERROR', message: String(error.message).slice(0, 256) }, truncated: false });
+        });
+        return;
+      }
+      if (!frame) {
+        void livePreview.grant({ ...identity, enabled: req.method === 'PUT' }).then(result => json(res, 200, { schema_version: '1.0', ...result, truncated: false })).catch(error => {
+          if (!res.destroyed && !res.writableEnded) json(res, previewErrorStatus(error), { schema_version: '1.0', error: { code: error.code ?? 'INTERNAL_ERROR', message: String(error.message).slice(0, 256) }, truncated: false });
+        });
+        return;
+      }
+      const controller = new AbortController();
+      const cancel = () => { if (!res.writableEnded) controller.abort(); };
+      req.once('aborted', cancel);
+      res.once('close', cancel);
+      void livePreview.capture({ ...identity, signal: controller.signal }).then(result => {
+        if (controller.signal.aborted || res.destroyed) return;
+        res.writeHead(200, {
+          'cache-control': 'no-store',
+          'content-type': 'image/png',
+          'content-length': result.png.length,
+          'x-spectre-captured-at': result.captured_at,
+          'x-spectre-session-revision': String(result.revision),
+          'x-spectre-document-generation': String(result.document_generation),
+        });
+        res.end(result.png);
+      }).catch(error => {
+        if (!res.destroyed && !res.writableEnded) json(res, previewErrorStatus(error), { schema_version: '1.0', error: { code: error.code ?? 'INTERNAL_ERROR', message: String(error.message).slice(0, 256) }, truncated: false });
+      });
+      return;
+    }
+    const candidatePreviewMatch = pathname.match(/^\/v1\/sessions\/([^/]+)\/candidates\/([^/]+)\/(frame|consent)$/);
+    if (candidatePreviewMatch) {
+      const [, rawSessionId, rawCandidateId, action] = candidatePreviewMatch;
+      const sessionId = decodeURIComponent(rawSessionId);
+      const candidateId = decodeURIComponent(rawCandidateId);
+      const identity = { sessionId, candidateId, credentialId: principal.credential_id, role: principal.role };
+      if (!liveLab || typeof liveLab.grantCandidateFrame !== 'function') return json(res, 503, { schema_version: '1.0', error: { code: 'LIVE_LAB_UNAVAILABLE', message: 'candidate frames are unavailable' }, truncated: false });
+      if (action === 'consent') {
+        if (!['PUT', 'DELETE'].includes(req.method)) return json(res, 405, { schema_version: '1.0', error: { code: 'METHOD_NOT_ALLOWED', message: 'candidate consent accepts PUT or DELETE' }, truncated: false });
+        void liveLab.grantCandidateFrame({ ...identity, enabled: req.method === 'PUT' }).then(result => json(res, 200, { schema_version: '1.0', ...result, truncated: false })).catch(error => {
+          if (!res.destroyed && !res.writableEnded) json(res, previewErrorStatus(error), { schema_version: '1.0', error: { code: error.code ?? 'INTERNAL_ERROR', message: String(error.message).slice(0, 256) }, truncated: false });
+        });
+        return;
+      }
+      if (req.method !== 'GET') return json(res, 405, { schema_version: '1.0', error: { code: 'METHOD_NOT_ALLOWED', message: 'candidate frame accepts GET' }, truncated: false });
+      const controller = new AbortController();
+      const cancel = () => { if (!res.writableEnded) controller.abort(); };
+      req.once('aborted', cancel);
+      res.once('close', cancel);
+      void liveLab.captureCandidateFrame({ ...identity, signal: controller.signal }).then(result => {
+        if (controller.signal.aborted || res.destroyed) return;
+        res.writeHead(200, { 'cache-control': 'no-store', 'content-type': 'image/png', 'content-length': result.png.length, 'x-spectre-captured-at': result.captured_at, 'x-spectre-session-revision': String(result.revision), 'x-spectre-document-generation': String(result.document_generation), 'x-spectre-candidate-id': candidateId });
+        res.end(result.png);
+      }).catch(error => {
+        if (!res.destroyed && !res.writableEnded) json(res, previewErrorStatus(error), { schema_version: '1.0', error: { code: error.code ?? 'INTERNAL_ERROR', message: String(error.message).slice(0, 256) }, truncated: false });
+      });
+      return;
+    }
+    if (pathname === '/v1/lab') {
+      if (req.method !== 'POST') {
+        res.setHeader('allow', 'POST');
+        return json(res, 405, { schema_version: '1.0', error: { code: 'METHOD_NOT_ALLOWED', message: 'Live Lab accepts POST' }, truncated: false });
+      }
+      if (!liveLab || typeof liveLab.execute !== 'function') return json(res, 503, { schema_version: '1.0', error: { code: 'LIVE_LAB_UNAVAILABLE', message: 'Live Lab is unavailable' }, truncated: false });
+      void readJsonBody(req).then(command => liveLab.execute(command, principal)).then(result => {
+        if (res.destroyed || res.writableEnded) return;
+        const payload = JSON.stringify(result);
+        if (Buffer.byteLength(payload) > MAX_LAB_BODY_BYTES) return json(res, 502, { schema_version: '1.0', error: { code: 'RESPONSE_TOO_LARGE', message: 'Live Lab response exceeds 64 KiB' }, truncated: false });
+        res.writeHead(200, { 'cache-control': 'no-store', 'content-type': 'application/json; charset=utf-8', 'content-length': Buffer.byteLength(payload) });
+        res.end(payload);
+      }).catch(error => {
+        if (!res.destroyed && !res.writableEnded) json(res, labErrorStatus(error), { schema_version: '1.0', error: { code: error.code ?? 'INTERNAL_ERROR', message: String(error.message).slice(0, 256) }, truncated: false });
+      });
+      return;
+    }
     const sessionMatch = pathname.match(/^\/v1\/sessions\/([^/]+)$/);
     if (sessionMatch && req.method === 'GET') {
       const session = sessionProvider().find(item => item.session_id === decodeURIComponent(sessionMatch[1]));
-      return session ? json(res, 200, { ...session, live: session.state === 'ready', source: 'metadata' }) : json(res, 404, { schema_version: '1.0', error: { code: 'SESSION_NOT_FOUND', message: 'session not found' }, truncated: false });
+      return session ? json(res, 200, { ...session, source: 'metadata' }) : json(res, 404, { schema_version: '1.0', error: { code: 'SESSION_NOT_FOUND', message: 'session not found' }, truncated: false });
     }
     const runMatch = pathname.match(/^\/v1\/runs\/([^/]+)$/);
     if (runMatch && req.method === 'GET') {
@@ -155,12 +531,23 @@ export async function startDashboard({ host = '127.0.0.1', port = DEFAULT_PORT, 
     server.once('error', onError);
     server.listen(port, host, onListening);
   });
+  let promotionIpc;
+  try {
+    if (promotionRuntimePaths) promotionIpc = await startPromotionIpc({ ...promotionRuntimePaths, credentials, liveLab });
+  } catch (error) {
+    await closeServer(server).catch(() => {});
+    throw error;
+  }
   const address = server.address();
   const boundPort = typeof address === 'object' && address ? address.port : port;
   const stop = async () => {
     for (const client of clients) client.end();
     clients.clear();
-    await closeServer(server);
+    try {
+      await closeServer(server);
+    } finally {
+      await promotionIpc?.stop();
+    }
   };
   return { host, port: boundPort, url: `${tls === undefined ? 'http' : 'https'}://${host}:${boundPort}`, publishEvent, stop };
 }

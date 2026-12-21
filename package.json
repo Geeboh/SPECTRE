@@ -1,13 +1,11 @@
 {
-  "name": "omp-playwright-fast",
-  "version": "3.0.0-preview.1",
+  "name": "omp-spectre",
+  "version": "3.0.0-rc.3",
   "private": true,
   "license": "MIT",
-  "description": "OMP Playwright smart browser QA plugin: Chromium, Firefox, WebKit, impact analysis, bounded workers, timings",
+  "description": "SPECTRE browser QA and live design lab for OMP",
   "type": "module",
   "bin": {
-    "omp-pw-fast": "./bin/pw-smart.mjs",
-    "spectre-service": "./bin/spectre-service.mjs",
     "spectre": "./bin/spectre.mjs"
   },
   "omp": {
@@ -19,14 +17,21 @@
     "src",
     "bin",
     "skills",
+    "docs/release-3.0.0-rc.3.md",
     "README.md",
-    "AGENTS.snippet.md"
+    "AGENTS.snippet.md",
+    "scripts/diagnose-install.mjs",
+    "install.sh",
+    "scripts/spectre-node-bootstrap.sh",
+    "scripts/benchmark-m3.mjs"
   ],
   "engines": {
     "node": ">=24"
   },
   "scripts": {
-    "test": "node --test tests/*.test.mjs"
+    "test": "node --test --test-concurrency=1 tests/*.test.mjs",
+    "lab": "node tests/live-lab/server.mjs",
+    "live-lab:test": "playwright test --config=playwright.config.mjs"
   },
   "devDependencies": {
     "@playwright/test": "1.65.2"

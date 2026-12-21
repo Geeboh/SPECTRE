@@ -1,8 +1,10 @@
-import { randomUUID, timingSafeEqual } from 'node:crypto';
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { statSync } from 'node:fs';
 import http from 'node:http';
 import { isAbsolute } from 'node:path';
 import { createCapabilityReport, createCommandResult } from './contracts.mjs';
+import { LabCandidateManager } from './lab-candidates.mjs';
+import { LabOrchestrator } from './lab-orchestrator.mjs';
 import { JobExecutor } from './job-executor.mjs';
 import { JobManager } from './job-manager.mjs';
 import { BrowserSessionManager } from './browser-session.mjs';
@@ -11,7 +13,7 @@ import { SessionManager } from './session-manager.mjs';
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', '::1']);
 const MAX_URL_LENGTH = 2048;
 const MAX_RESPONSE_BYTES = 64 * 1024;
-export const SERVICE_VERSION = '3.0.0-preview.1';
+export const SERVICE_VERSION = '3.0.0-rc.3';
 const VALID_RUN_PROFILES = new Set(['quick', 'smoke', 'affected', 'failed', 'matrix', 'full']);
 const VALID_RUN_ENGINES = new Set(['chromium', 'firefox', 'webkit', 'all']);
 // shortcut: Replay stays process-local; persist a bounded ledger only if cross-restart replay is required.
@@ -141,6 +143,7 @@ async function runBrowserOpen(res, body, service, controller) {
       throw serviceError('RESPONSE_TOO_LARGE', 'browser response exceeds the service limit');
     }
     service.store?.put('session', ready.session_id, ready);
+    service.emitEvent('session.state', `Session ${ready.session_id} ready`);
     writeJsonBody(res, 201, responseBody);
     return true;
   } catch (error) {
@@ -191,7 +194,9 @@ async function closeBrowserSession(req, res, sessionId, service) {
   if (current.state === 'closed') return boundedJson(res, 200, { schema_version: '1.0', session: current, truncated: false });
   if (!['ready', 'failed'].includes(current.state)) throw serviceError('SESSION_CLOSED', 'browser session is not ready to close');
 
+  service.clearCandidatePreviewSession(sessionId);
   let failure;
+  try { await service.labCandidates.closeForBaseline(sessionId); } catch (error) { failure = error; }
   let latest = current;
   if (current.state === 'ready') {
     latest = service.sessionManager.transition(sessionId, current.revision, 'closing');
@@ -228,6 +233,7 @@ async function closeBrowserSession(req, res, sessionId, service) {
   latest = service.sessionManager.get(sessionId);
   latest = service.sessionManager.transition(sessionId, latest.revision, 'closed');
   service.store?.put('session', sessionId, latest);
+  service.emitEvent('session.state', `Session ${sessionId} closed`);
   return boundedJson(res, 200, { schema_version: '1.0', session: latest, truncated: false });
 }
 
@@ -416,11 +422,12 @@ async function clickBrowserControl(req, res, publicSessionId, controlRef, servic
 
 function errorStatus(error) {
   if (error.code === 'BODY_TOO_LARGE') return 413;
-  if (error.code === 'APPROVAL_REQUIRED') return 403;
+  if (['APPROVAL_REQUIRED', 'PERMISSION_DENIED'].includes(error.code)) return 403;
+  if (error.code === 'PREVIEW_RATE_LIMITED') return 429;
   if (error.code === 'ACTION_TIMEOUT') return 504;
   if (['INVALID_INPUT', 'INVALID_SESSION', 'INVALID_JOB', 'INVALID_JOB_TRANSITION', 'STALE_JOB_REVISION', 'UNTRUSTED_ORIGIN', 'UNSUPPORTED_CAPABILITY'].includes(error.code)) return 400;
-  if (['JOB_NOT_FOUND', 'SESSION_NOT_FOUND'].includes(error.code)) return 404;
-  if (['STALE_SESSION_REVISION', 'INVALID_SESSION_TRANSITION', 'SESSION_CLOSED', 'SESSION_BUSY', 'STALE_REFERENCE', 'CONTROL_NOT_ACTIONABLE', 'IDEMPOTENCY_KEY_CONFLICT', 'BROWSER_SESSION_UNAVAILABLE', 'REQUEST_ABORTED'].includes(error.code)) return 409;
+  if (['JOB_NOT_FOUND', 'SESSION_NOT_FOUND', 'CANDIDATE_NOT_FOUND'].includes(error.code)) return 404;
+  if (['STALE_SESSION_REVISION', 'STALE_CANDIDATE_REVISION', 'STALE_DOCUMENT_GENERATION', 'CANDIDATE_CONFLICT', 'NO_HISTORY', 'INVALID_SESSION_TRANSITION', 'SESSION_CLOSED', 'SESSION_BUSY', 'PREVIEW_CAPTURE_IN_PROGRESS', 'STALE_REFERENCE', 'CONTROL_NOT_ACTIONABLE', 'IDEMPOTENCY_KEY_CONFLICT', 'BROWSER_SESSION_UNAVAILABLE', 'REQUEST_ABORTED'].includes(error.code)) return 409;
   if (['BROWSER_LAUNCH_FAILED', 'BROWSER_CLOSE_FAILED', 'BROWSER_DISCONNECTED', 'BROWSER_ACTION_FAILED', 'RESPONSE_TOO_LARGE'].includes(error.code)) return 502;
   return 500;
 }
@@ -466,6 +473,13 @@ async function handleRequest(req, res, service) {
   if (pathname === '/v1/capabilities') {
     if (req.method !== 'GET') return json(res, 405, errorBody('METHOD_NOT_ALLOWED', 'only GET is supported'));
     return json(res, 200, capabilityReport);
+  }
+  if (pathname === '/v1/lab') {
+    if (req.method !== 'POST') return json(res, 405, errorBody('METHOD_NOT_ALLOWED', 'Live Lab accepts POST'));
+    if (!operatorTokenMatches(req, service.operatorToken)) return json(res, 401, errorBody('AUTH_REQUIRED', 'operator authorization required'));
+    const command = await readJson(req);
+    const result = await service.labCandidates.execute(command, { credential_id: 'service-operator', role: 'operator' });
+    return boundedJson(res, 200, result);
   }
   if (pathname === '/v1/runs' && req.method === 'POST') {
     if (!operatorTokenMatches(req, service.operatorToken)) return json(res, 401, errorBody('AUTH_REQUIRED', 'operator authorization required'));
@@ -553,7 +567,8 @@ async function handleRequest(req, res, service) {
   return json(res, 404, errorBody('NOT_FOUND', 'route not found'));
 }
 
-export async function startService({ host = '127.0.0.1', port, capabilities, sessionManager = new SessionManager(), jobManager = new JobManager(), browserSessionManager = new BrowserSessionManager(), store, operatorToken, authorizeBrowserAction, onEvent, retentionDays = 30, jobExecutor, executorOptions = {} } = {}) {
+export async function startService({ host = '127.0.0.1', port, capabilities, sessionManager = new SessionManager(), jobManager = new JobManager(), browserSessionManager, diagnosticFd = null, store, operatorToken, authorizeBrowserAction, onEvent, retentionDays = 30, jobExecutor, executorOptions = {} } = {}) {
+  browserSessionManager ??= new BrowserSessionManager({ diagnosticFd });
   if (!LOOPBACK_HOSTS.has(host)) throw new Error('service host must be loopback');
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('service port must be an integer from 0 to 65535');
   if (operatorToken !== undefined && (typeof operatorToken !== 'string' || operatorToken.trim() === '' || /\s/.test(operatorToken))) throw new Error('operatorToken must be a non-empty token without whitespace');
@@ -581,6 +596,12 @@ export async function startService({ host = '127.0.0.1', port, capabilities, ses
     for (const job of store.list('job')) {
       const restored = jobManager.restore(job);
       if (restored.state !== job.state || restored.revision !== job.revision) store.put('job', restored.job_id, restored);
+    }
+    for (const group of store.list('lab_group')) {
+      if (['active', 'closing'].includes(group.state)) {
+        group.state = 'failed';
+        store.put('lab_group', group.session_id, group);
+      }
     }
   }
   const capabilityReport = capabilities ?? createCapabilityReport({
@@ -616,6 +637,399 @@ export async function startService({ host = '127.0.0.1', port, capabilities, ses
     pendingBrowserActions: new Set(),
     pumpJobs: () => {},
   };
+  service.livePreviewGrants = new Map();
+  service.livePreviewCaptures = new Map();
+  service.livePreviewLastCapture = new Map();
+  service.clearLivePreviewSession = sessionId => {
+    let revoked = false;
+    for (const [key, grant] of service.livePreviewGrants) {
+      if (grant.session_id === sessionId) {
+        service.livePreviewGrants.delete(key);
+        revoked = true;
+      }
+    }
+    if (revoked && !service.stopping) service.emitEvent('preview.state', `Live preview stopped for session ${sessionId}`);
+    service.livePreviewCaptures.get(sessionId)?.controller.abort();
+    service.livePreviewLastCapture.delete(sessionId);
+  };
+  service.candidatePreviewGrants = new Map();
+  service.candidatePreviewCaptures = new Map();
+  service.candidatePreviewLastCapture = new Map();
+  service.pendingCandidatePreviewCaptures = new Set();
+  service.clearCandidatePreviewSession = sessionId => {
+    for (const [key, grant] of service.candidatePreviewGrants) if (grant.session_id === sessionId) service.candidatePreviewGrants.delete(key);
+    for (const [key, capture] of service.candidatePreviewCaptures) {
+      if (capture.session_id === sessionId) {
+        capture.controller.abort();
+        service.candidatePreviewCaptures.delete(key);
+      }
+    }
+    for (const key of service.candidatePreviewLastCapture.keys()) if (JSON.parse(key)[0] === sessionId) service.candidatePreviewLastCapture.delete(key);
+  };
+  service.livePreview = Object.freeze({
+    async grant({ sessionId, credentialId, enabled }) {
+      if (typeof credentialId !== 'string' || credentialId === '' || typeof sessionId !== 'string' || typeof enabled !== 'boolean') {
+        throw serviceError('INVALID_INPUT', 'credentialId, sessionId, and enabled are required');
+      }
+      const session = sessionManager.get(sessionId);
+      if (!session.browser_backed || session.state !== 'ready') throw serviceError('BROWSER_SESSION_UNAVAILABLE', 'session is not a ready browser session');
+      const key = JSON.stringify([credentialId, sessionId]);
+      if (!enabled) {
+        const revoked = service.livePreviewGrants.delete(key);
+        const capture = service.livePreviewCaptures.get(sessionId);
+        if (capture?.grant_key === key) capture.controller.abort();
+        if (revoked) service.emitEvent('preview.state', `Live preview disabled for session ${sessionId}`);
+        return { session_id: sessionId, enabled: false };
+      }
+      const alreadyGranted = service.livePreviewGrants.has(key);
+      service.livePreviewGrants.set(key, { credential_id: credentialId, session_id: sessionId });
+      if (!alreadyGranted) service.emitEvent('preview.state', `Live preview enabled for session ${sessionId}`);
+      return { session_id: sessionId, enabled: true };
+    },
+    async select({ sessionId, credentialId, selector }) {
+      const key = JSON.stringify([credentialId, sessionId]);
+      if (!service.livePreviewGrants.has(key)) throw serviceError('APPROVAL_REQUIRED', 'live preview consent is required');
+      const session = sessionManager.get(sessionId);
+      if (!session.browser_backed || session.state !== 'ready') throw serviceError('BROWSER_SESSION_UNAVAILABLE', 'session is not a ready browser session');
+      const browserSessionId = service.browserSessions.get(sessionId);
+      if (!browserSessionId) throw serviceError('BROWSER_SESSION_UNAVAILABLE', 'browser session is unavailable');
+      const target = await browserSessionManager.inspectPreviewTarget(browserSessionId, selector);
+      const latest = sessionManager.get(sessionId);
+      if (latest.state !== 'ready' || latest.revision !== session.revision) throw serviceError('STALE_SESSION_REVISION', 'session changed during target selection');
+      service.emitEvent('preview.target', `Target outlined for session ${sessionId}`);
+      return { session_id: sessionId, revision: latest.revision, selector: target.selector, box: target.box };
+    },
+    async capture({ sessionId, credentialId, signal }) {
+      const key = JSON.stringify([credentialId, sessionId]);
+      if (!service.livePreviewGrants.has(key)) throw serviceError('APPROVAL_REQUIRED', 'live preview consent is required');
+      if (service.stopping) throw serviceError('REQUEST_ABORTED', 'service is stopping');
+      if (signal?.aborted) throw serviceError('REQUEST_ABORTED', 'preview capture was canceled');
+      if (service.livePreviewCaptures.has(sessionId)) throw serviceError('PREVIEW_CAPTURE_IN_PROGRESS', 'a preview capture is already running');
+      const session = sessionManager.get(sessionId);
+      if (!session.browser_backed || session.state !== 'ready') throw serviceError('BROWSER_SESSION_UNAVAILABLE', 'session is not a ready browser session');
+      const browserSessionId = service.browserSessions.get(sessionId);
+      if (!browserSessionId) throw serviceError('BROWSER_SESSION_UNAVAILABLE', 'browser session is unavailable');
+      const startedAt = Date.now();
+      if (startedAt - (service.livePreviewLastCapture.get(sessionId) ?? 0) < 250) throw serviceError('PREVIEW_RATE_LIMITED', 'preview captures are limited to 4 per second');
+      service.livePreviewLastCapture.set(sessionId, startedAt);
+      const controller = new AbortController();
+      const abort = () => controller.abort();
+      signal?.addEventListener('abort', abort, { once: true });
+      const capture = { controller, grant_key: key };
+      service.livePreviewCaptures.set(sessionId, capture);
+      const operation = (async () => {
+        try {
+          const frame = await browserSessionManager.capturePreview(browserSessionId, { signal: controller.signal });
+          if (controller.signal.aborted) throw serviceError('REQUEST_ABORTED', 'preview capture was canceled');
+          const latest = sessionManager.get(sessionId);
+          if (latest.state !== 'ready' || latest.revision !== session.revision) throw serviceError('STALE_SESSION_REVISION', 'session changed during preview capture');
+          return { ...frame, session_id: sessionId, revision: latest.revision };
+        } catch (error) {
+          if (service.livePreviewGrants.delete(key)) service.emitEvent('preview.state', `Live preview capture failed for session ${sessionId}`);
+          throw error;
+        } finally {
+          signal?.removeEventListener('abort', abort);
+          if (service.livePreviewCaptures.get(sessionId) === capture) service.livePreviewCaptures.delete(sessionId);
+        }
+      })();
+      capture.operation = operation;
+      service.pendingLivePreviewCaptures.add(operation);
+      try {
+        return await operation;
+      } finally {
+        service.pendingLivePreviewCaptures.delete(operation);
+      }
+    },
+  });
+  service.pendingLivePreviewCaptures = new Set();
+  service.labCandidates = new LabCandidateManager({
+    store, sessionManager, browserSessionManager,
+    browserSessions: service.browserSessions,
+    emitEvent: (type, summary) => service.emitEvent(type, summary),
+  });
+  service.labOrchestrator = new LabOrchestrator({
+    store,
+    emitEvent: ({ type, summary }) => service.emitEvent(type, summary),
+  });
+  const workflowOwner = (workflowId, actor, { checkBaseline = true } = {}) => {
+    if (!actor || typeof actor.credential_id !== 'string' || !['operator', 'administrator'].includes(actor.role)) {
+      throw serviceError('PERMISSION_DENIED', 'operator role required for workflow coordination');
+    }
+    const workflow = service.labOrchestrator.getWorkflow(workflowId);
+    if (actor.role !== 'administrator' && workflow.integrator_id !== actor.credential_id) {
+      throw serviceError('PERMISSION_DENIED', 'workflow belongs to another dashboard credential');
+    }
+    if (checkBaseline && sessionManager.get(workflow.session_id).revision !== workflow.baseline_revision) {
+      throw serviceError('STALE_SESSION_REVISION', 'workflow baseline session changed');
+    }
+    return workflow;
+  };
+  const workflowAgent = (workflowId, actor) => {
+    if (!actor || typeof actor.credential_id !== 'string' || !['operator', 'administrator'].includes(actor.role) ||
+        typeof actor.agent_id !== 'string' || actor.agent_id.trim() === '') {
+      throw serviceError('PERMISSION_DENIED', 'authenticated workflow agent identity is required');
+    }
+    const workflow = service.labOrchestrator.getWorkflow(workflowId);
+    if (actor.role !== 'administrator' && workflow.integrator_id !== actor.credential_id) {
+      throw serviceError('PERMISSION_DENIED', 'workflow belongs to another dashboard credential');
+    }
+    if (sessionManager.get(workflow.session_id).revision !== workflow.baseline_revision) {
+      throw serviceError('STALE_SESSION_REVISION', 'workflow baseline session changed');
+    }
+    return workflow;
+  };
+  const workflowApi = {
+    create({ workflow_id = randomUUID(), mode, session_id, baseline_revision }, actor) {
+      if (!actor || typeof actor.credential_id !== 'string' || !['operator', 'administrator'].includes(actor.role)) {
+        throw serviceError('PERMISSION_DENIED', 'operator role required for workflow coordination');
+      }
+      const baseline = sessionManager.get(session_id);
+      if (!baseline.browser_backed || baseline.state !== 'ready') throw serviceError('BROWSER_SESSION_UNAVAILABLE', 'workflow baseline must be a ready managed browser session');
+      if (baseline.revision !== baseline_revision) throw serviceError('STALE_SESSION_REVISION', 'workflow baseline session changed');
+      return service.labOrchestrator.createWorkflow({
+        workflowId: workflow_id, mode, integratorId: actor.credential_id,
+        sessionId: session_id, baselineRevision: baseline.revision,
+      });
+    },
+    get(workflowId, actor) {
+      workflowOwner(workflowId, actor);
+      return service.labOrchestrator.getWorkflow(workflowId);
+    },
+    async addCandidate(workflowId, candidateId, actor, options, signal) {
+      const workflow = workflowOwner(workflowId, actor);
+      if (typeof actor.agent_id !== 'string' || actor.agent_id.trim() === '') throw serviceError('PERMISSION_DENIED', 'authenticated workflow agent identity is required');
+      await service.labCandidates.candidateSessionId(workflow.session_id, candidateId, actor.credential_id, actor.role);
+      if (signal?.aborted) throw serviceError('REQUEST_CANCELLED', 'workflow request canceled');
+      return service.labOrchestrator.addCandidate(workflowId, { candidateId, agentId: actor.agent_id }, options);
+    },
+    startCandidateWork(workflowId, actor, options) {
+      workflowOwner(workflowId, actor);
+      return service.labOrchestrator.startCandidateWork(workflowId, options);
+    },
+    completeCandidate(workflowId, candidateId, evidence, actor, options) {
+      const workflow = workflowAgent(workflowId, actor);
+      const candidate = workflow.candidates.find(item => item.candidate_id === candidateId);
+      if (!candidate || candidate.agent_id !== actor.agent_id) throw serviceError('PERMISSION_DENIED', 'only the assigned candidate agent can submit its work');
+      return service.labOrchestrator.completeCandidate(workflowId, { candidateId, agentId: actor.agent_id, evidence }, options);
+    },
+    assignReviewer(workflowId, actor, options) {
+      workflowOwner(workflowId, actor);
+      if (actor.agent_kind !== 'sub' || typeof actor.agent_id !== 'string' || actor.agent_id.trim() === '') {
+        throw serviceError('PERMISSION_DENIED', 'independent reviewer subagent identity is required');
+      }
+      return service.labOrchestrator.assignReviewer(workflowId, { reviewerId: actor.agent_id }, options);
+    },
+    review(workflowId, input, actor, options) {
+      const workflow = workflowAgent(workflowId, actor);
+      if (workflow.reviewer?.agent_id !== actor.agent_id) throw serviceError('PERMISSION_DENIED', 'only the assigned independent reviewer can submit a review');
+      return service.labOrchestrator.reviewWorkflow(workflowId, { ...input, reviewerId: actor.agent_id }, options);
+    },
+    accept(workflowId, candidateId, actor, options) {
+      workflowOwner(workflowId, actor);
+      return service.labOrchestrator.acceptWorkflow(workflowId, {
+        actorId: actor.credential_id, role: 'integrator', selectedCandidateId: candidateId,
+      }, options);
+    },
+    async cancel(workflowId, actor, options) {
+      const workflow = workflowOwner(workflowId, actor, { checkBaseline: false });
+      let canceled = workflow;
+      if (workflow.state === 'cancelled') {
+        if (options?.expectedRevision !== undefined && options.expectedRevision !== workflow.revision) {
+          throw serviceError('STALE_WORKFLOW_REVISION', 'workflow revision changed');
+        }
+      } else {
+        canceled = service.labOrchestrator.cancelWorkflow(workflowId, {
+          actorId: actor.credential_id, role: 'integrator',
+        }, options);
+      }
+      service.clearCandidatePreviewSession(workflow.session_id);
+      try {
+        await service.labCandidates.closeForBaseline(workflow.session_id);
+      } catch (error) {
+        service.emitEvent('lab.workflow_action', `Workflow ${workflowId} cancel by agent ${actor.agent_id} revision ${canceled.revision} candidate cleanup failed`);
+        throw error;
+      }
+      return canceled;
+    },
+  };
+  workflowApi.execute = async (command, actor, signal) => {
+    if (!command || typeof command !== 'object' || Array.isArray(command) ||
+        !actor || typeof actor.credential_id !== 'string' ||
+        !['operator', 'administrator'].includes(actor.role) ||
+        typeof actor.agent_id !== 'string' || actor.agent_id.trim() === '' || actor.agent_id.length > 128 || !['main', 'sub'].includes(actor.agent_kind)) {
+      throw serviceError('PERMISSION_DENIED', 'authenticated workflow command context is required');
+    }
+    if (signal?.aborted) throw serviceError('REQUEST_CANCELLED', 'workflow request canceled');
+    const { action, workflow_id: workflowId, expected_revision: revision } = command;
+    const options = revision === undefined ? {} : { expectedRevision: revision };
+    const announce = operation => Promise.resolve(operation).then(record => {
+      if (action !== 'get') {
+        service.emitEvent('lab.workflow_action', `Workflow ${record.workflow_id} ${action} by agent ${actor.agent_id} revision ${record.revision}`);
+      }
+      return actor.agent_kind === 'sub' && ['add_candidate', 'complete_candidate'].includes(action)
+        ? { ...record, candidates: record.candidates.filter(candidate => candidate.agent_id === actor.agent_id) }
+        : record;
+    });
+    const requireMain = () => {
+      if (actor.agent_kind !== 'main') throw serviceError('PERMISSION_DENIED', 'only the invoking agent can coordinate this workflow action');
+    };
+    const requireSub = () => {
+      if (actor.agent_kind !== 'sub') throw serviceError('PERMISSION_DENIED', 'only an assigned subagent can submit candidate or review work');
+    };
+    switch (action) {
+      case 'create':
+        requireMain();
+        return announce(workflowApi.create({
+          workflow_id: randomUUID(), mode: command.mode,
+          session_id: command.session_id, baseline_revision: command.baseline_revision,
+        }, actor));
+      case 'get':
+        requireMain();
+        return workflowApi.get(workflowId, actor);
+      case 'add_candidate':
+        requireSub();
+        return announce(workflowApi.addCandidate(workflowId, command.candidate_id, actor, options, signal));
+      case 'start_candidate_work':
+        requireMain();
+        return announce(workflowApi.startCandidateWork(workflowId, actor, options));
+      case 'complete_candidate':
+        requireSub();
+        return announce(workflowApi.completeCandidate(workflowId, command.candidate_id, command.evidence, actor, options));
+      case 'assign_reviewer':
+        requireSub();
+        return announce(workflowApi.assignReviewer(workflowId, actor, options));
+      case 'review':
+        requireSub();
+        return announce(workflowApi.review(workflowId, {
+          decision: command.decision, evidence: command.evidence,
+          selectedCandidateId: command.selected_candidate_id, candidateIds: command.candidate_ids,
+        }, actor, options));
+      case 'accept':
+        requireMain();
+        return announce(workflowApi.accept(workflowId, command.selected_candidate_id, actor, options));
+      case 'cancel':
+        requireMain();
+        return announce(workflowApi.cancel(workflowId, actor, options));
+      default:
+        throw serviceError('INVALID_INPUT', 'unsupported workflow action');
+    }
+  };
+
+  const promotionApi = Object.freeze({
+    async manifest(workflowId, candidateRevision, actor) {
+      if (actor?.role !== 'operator' || actor.agent_kind !== 'main' || typeof actor.agent_id !== 'string' ||
+          !actor.agent_id.trim() || actor.agent_id.length > 128 || /[\u0000-\u001f\u007f]/.test(actor.agent_id)) {
+        throw serviceError('PERMISSION_DENIED', 'authorized main-agent operator identity required');
+      }
+      const workflow = workflowOwner(workflowId, actor);
+      if (workflow.state !== 'accepted' || !workflow.accepted_candidate_id) throw serviceError('WORKFLOW_NOT_ACCEPTED', 'workflow has no accepted candidate');
+      const manifest = await service.labCandidates.readManifest(
+        workflow.session_id, workflow.accepted_candidate_id, actor.credential_id, actor.role, candidateRevision,
+      );
+      return { workflow_revision: workflow.revision, promotion_revision: service.labOrchestrator.getPromotion(workflowId).revision, manifest };
+    },
+    async propose(input, actor, signal) {
+      if (actor?.role !== 'operator' || actor.agent_kind !== 'main' || typeof actor.agent_id !== 'string' ||
+          !actor.agent_id.trim() || actor.agent_id.length > 128 || /[\u0000-\u001f\u007f]/.test(actor.agent_id)) {
+        throw serviceError('PERMISSION_DENIED', 'authorized main-agent operator identity required');
+      }
+      if (signal?.aborted) throw serviceError('REQUEST_CANCELLED', 'promotion request canceled');
+      if (typeof input.fingerprint_before !== 'string' || !/^[a-f0-9]{64}$/.test(input.fingerprint_before) ||
+          typeof input.fingerprint_after !== 'string' || input.fingerprint_before !== input.fingerprint_after) {
+        throw serviceError('WORKSPACE_DRIFT', 'workspace fingerprints differ');
+      }
+      const workflow = workflowOwner(input.workflow_id, actor);
+      if (workflow.state !== 'accepted' || workflow.accepted_candidate_id !== input.candidate_id) {
+        throw serviceError('WORKFLOW_NOT_ACCEPTED', 'workflow has no accepted candidate selected');
+      }
+      const expectedProposal = {
+        actorId: actor.credential_id,
+        role: actor.role,
+        expectedWorkflowRevision: input.expected_workflow_revision,
+        expectedPromotionRevision: input.expected_promotion_revision,
+        candidateId: input.candidate_id,
+        candidateRevision: input.expected_candidate_revision,
+        manifestDigest: input.manifest_digest,
+        workspaceFingerprint: input.fingerprint_after,
+        idempotencyKey: input.idempotency_key,
+      };
+      if (service.labOrchestrator.getPromotion(input.workflow_id).records.some(record => record.idempotency_key === input.idempotency_key)) {
+        return service.labOrchestrator.proposePromotion(input.workflow_id, expectedProposal);
+      }
+      const manifest = await service.labCandidates.readManifest(
+        workflow.session_id, workflow.accepted_candidate_id, actor.credential_id, actor.role, input.expected_candidate_revision,
+      );
+      if (signal?.aborted) throw serviceError('REQUEST_CANCELLED', 'promotion request canceled');
+      const manifestDigest = createHash('sha256').update(JSON.stringify(manifest)).digest('hex');
+      if (manifestDigest !== input.manifest_digest) throw serviceError('STALE_CANDIDATE_REVISION', 'accepted candidate manifest changed');
+      return service.labOrchestrator.proposePromotion(input.workflow_id, { ...expectedProposal, manifestDigest });
+    },
+  });
+  Object.freeze(workflowApi);
+  
+  service.liveLab = Object.freeze({
+    workflow: workflowApi,
+    promotion: promotionApi,
+    execute: async (command, principal) => {
+      if (command.operation === 'close') service.clearCandidatePreviewSession(command.session_id);
+      return service.labCandidates.execute(command, principal);
+    },
+    async grantCandidateFrame({ sessionId, candidateId, credentialId, role, enabled }) {
+      if (typeof enabled !== 'boolean' || !credentialId || !sessionId || !candidateId) throw serviceError('INVALID_INPUT', 'candidate frame consent identity is required');
+      const key = JSON.stringify([credentialId, sessionId, candidateId]);
+      if (!enabled) {
+        service.candidatePreviewGrants.delete(key);
+        for (const capture of service.candidatePreviewCaptures.values()) if (capture.grant_key === key) capture.controller.abort();
+        return { session_id: sessionId, candidate_id: candidateId, enabled: false };
+      }
+      const candidateSessionId = await service.labCandidates.candidateSessionId(sessionId, candidateId, credentialId, role);
+      service.candidatePreviewGrants.set(key, { credential_id: credentialId, session_id: sessionId, candidate_id: candidateId, candidate_session_id: candidateSessionId });
+      return { session_id: sessionId, candidate_id: candidateId, enabled: true };
+    },
+    async captureCandidateFrame({ sessionId, candidateId, credentialId, role, signal }) {
+      const grantKey = JSON.stringify([credentialId, sessionId, candidateId]);
+      const captureKey = JSON.stringify([sessionId, candidateId]);
+      const grant = service.candidatePreviewGrants.get(grantKey);
+      if (!grant) throw serviceError('APPROVAL_REQUIRED', 'candidate frame consent is required');
+      if (service.stopping || signal?.aborted) throw serviceError('REQUEST_ABORTED', 'candidate frame capture was canceled');
+      if (service.candidatePreviewCaptures.has(captureKey)) throw serviceError('PREVIEW_CAPTURE_IN_PROGRESS', 'a candidate frame capture is already running');
+      const now = Date.now();
+      if (now - (service.candidatePreviewLastCapture.get(captureKey) ?? 0) < 250) throw serviceError('PREVIEW_RATE_LIMITED', 'candidate preview captures are limited to 4 per second');
+      service.candidatePreviewLastCapture.set(captureKey, now);
+      const controller = new AbortController();
+      const abort = () => controller.abort();
+      signal?.addEventListener('abort', abort, { once: true });
+      const capture = { controller, session_id: sessionId, grant_key: grantKey };
+      service.candidatePreviewCaptures.set(captureKey, capture);
+      const operation = (async () => {
+        try {
+          const candidateSessionId = await service.labCandidates.candidateSessionId(sessionId, candidateId, credentialId, role);
+          const candidate = sessionManager.get(candidateSessionId);
+          if (candidate.state !== 'ready') throw serviceError('BROWSER_SESSION_UNAVAILABLE', 'candidate browser session is unavailable');
+          const browserId = service.browserSessions.get(candidateSessionId);
+          if (!browserId) throw serviceError('BROWSER_SESSION_UNAVAILABLE', 'candidate browser session is unavailable');
+          const frame = await browserSessionManager.capturePreview(browserId, { signal: controller.signal });
+          if (controller.signal.aborted || service.candidatePreviewGrants.get(grantKey) !== grant) throw serviceError('REQUEST_ABORTED', 'candidate frame capture was canceled');
+          await service.labCandidates.candidateSessionId(sessionId, candidateId, credentialId, role);
+          const latest = sessionManager.get(candidateSessionId);
+          if (latest.state !== 'ready' || latest.revision !== candidate.revision) throw serviceError('STALE_SESSION_REVISION', 'candidate session changed during capture');
+          return { ...frame, session_id: sessionId, candidate_id: candidateId, revision: latest.revision };
+        } catch (error) {
+          if (service.candidatePreviewGrants.get(grantKey) === grant) service.candidatePreviewGrants.delete(grantKey);
+          throw error;
+        } finally {
+          signal?.removeEventListener('abort', abort);
+          if (service.candidatePreviewCaptures.get(captureKey) === capture) service.candidatePreviewCaptures.delete(captureKey);
+        }
+      })();
+      service.pendingCandidatePreviewCaptures.add(operation);
+      try {
+        return await operation;
+      } finally {
+        service.pendingCandidatePreviewCaptures.delete(operation);
+      }
+    },
+  });
   const finishJob = ({ job, state, result }) => {
     try {
       const current = jobManager.get(job.job_id);
@@ -662,6 +1076,7 @@ export async function startService({ host = '127.0.0.1', port, capabilities, ses
   browserSessionManager.on?.('failed', browserSessionId => {
     const sessionId = [...service.browserSessions].find(([, id]) => id === browserSessionId)?.[0];
     if (!sessionId) return;
+    service.clearLivePreviewSession(sessionId);
     service.browserSessions.delete(sessionId);
     try {
       const current = sessionManager.get(sessionId);
@@ -702,6 +1117,13 @@ export async function startService({ host = '127.0.0.1', port, capabilities, ses
       service.stopping = true;
       clearInterval(retentionTimer);
       stopPromise = (async () => {
+        for (const controller of service.activeBrowserOpens) controller.abort();
+        service.browserActions.clear();
+        for (const sessionId of service.browserSessions.keys()) {
+          service.clearLivePreviewSession(sessionId);
+          service.clearCandidatePreviewSession(sessionId);
+        }
+        await service.labCandidates.closeAllGroups();
         const activeJobIds = await executor.stop();
         for (const jobId of activeJobIds) {
           try {
@@ -711,9 +1133,7 @@ export async function startService({ host = '127.0.0.1', port, capabilities, ses
             store?.put('job', canceled.job_id, canceled);
           } catch {}
         }
-        for (const controller of service.activeBrowserOpens) controller.abort();
-        service.browserActions.clear();
-        await Promise.allSettled([...service.pendingBrowserActions, ...service.pendingBrowserOpens]);
+        await Promise.allSettled([...service.pendingBrowserActions, ...service.pendingBrowserOpens, ...service.pendingLivePreviewCaptures, ...service.pendingCandidatePreviewCaptures]);
         try {
           await browserSessionManager.closeAll();
         } finally {
@@ -727,5 +1147,5 @@ export async function startService({ host = '127.0.0.1', port, capabilities, ses
     }
     return stopPromise;
   };
-  return { server, url: `http://${urlHost}:${boundPort}`, stop, applySettings: service.applySettings };
+  return { server, url: `http://${urlHost}:${boundPort}`, stop, applySettings: service.applySettings, livePreview: service.livePreview, liveLab: service.liveLab };
 }
