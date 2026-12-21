@@ -1140,6 +1140,7 @@ function activateLegacyMigration(roots, legacy, installRoot, generation, package
     if (process.env.SPECTRE_TEST_FAIL_BEFORE_MANIFEST_COMMIT === '1') throw new Error('activation failed before lifecycle manifest commit by test request');
     const generations = [installRoot];
     atomicJson(roots.manifest, { name: PLUGIN_NAME, integrationMode: 'registered', generation, installRoot, generations, version: packageInfo.version, packageSha256, cli: launcher.record, browserSmoke, selfTest });
+    rmSync(roots.journal, { force: true });
     return { installed: true, updated: false, migrated: true, backup, generation, installRoot, version: packageInfo.version };
   } catch (error) {
     recoverLegacyMigration(roots, journal);

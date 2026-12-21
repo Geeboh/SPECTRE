@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { lstatSync, readFileSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 
@@ -11,6 +11,7 @@ test('legacy migration installs the recorded public spectre launcher', () => {
   const stateHome = process.env.XDG_STATE_HOME || join(home, '.local', 'state');
   const manifestPath = join(stateHome, 'spectre', 'lifecycle.json');
   const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+  assert.equal(existsSync(join(stateHome, 'spectre', 'lifecycle-journal.json')), false, 'successful migration removes its recovery journal');
   const launcher = join(home, '.local', 'bin', 'spectre');
 
   assert.equal(manifest.cli?.path, launcher, 'manifest names the user-facing launcher');
