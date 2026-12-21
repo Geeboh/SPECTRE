@@ -17,6 +17,7 @@
     "src",
     "bin",
     "skills",
+    "docs/release-3.0.0-rc.3.md",
     "README.md",
     "AGENTS.snippet.md",
     "scripts/diagnose-install.mjs",
