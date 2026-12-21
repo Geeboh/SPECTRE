@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { randomBytes, randomUUID, createHash } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
 import { accessSync, constants, existsSync, mkdirSync, readFileSync, writeFileSync, chmodSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -59,9 +60,32 @@ function findExecutable(name) {
 
 function s2Status() {
   const executable = findExecutable('omp');
-  return executable
-    ? level('blocked_by_host', 'model_independent_omp_introspection_unqualified', 'OMP executable presence check', [check('omp_cli', 'present', 'OMP executable is present; no documented version-qualified model-free registration interface is available in this runner.')])
-    : level('unsupported', 'omp_not_installed', 'PATH executable presence check', [check('omp_cli', 'missing', 'OMP executable is not installed.')]);
+  if (!executable) return level('unsupported', 'omp_not_installed', 'PATH executable presence check', [check('omp_cli', 'missing', 'OMP executable is not installed.')]);
+
+  const inspect = args => spawnSync(executable, args, { encoding: 'utf8', timeout: 15_000, maxBuffer: 2 * 1024 * 1024 });
+  const version = inspect(['--version']);
+  const checks = [check('omp_cli', 'present', 'OMP executable is present.'), check('omp_version', version.status === 0 ? 'passed' : 'blocked_by_host', 'OMP CLI version was inspected.', { version: version.stdout?.trim() ?? null })];
+  if (version.error || version.status !== 0 || !version.stdout?.trim()) return level('blocked_by_host', 'omp_version_introspection_unavailable', 'OMP model-independent integration', checks);
+
+  const inspected = inspect(['plugin', 'doctor', '--json']);
+  if (inspected.error || inspected.status !== 0) return level('blocked_by_host', 'omp_plugin_introspection_unavailable', 'OMP model-independent integration', [...checks, check('omp_registration', 'blocked_by_host', 'OMP plugin doctor could not inspect the active profile.')]);
+  let plugins;
+  try { plugins = JSON.parse(inspected.stdout); } catch {}
+  if (!Array.isArray(plugins)) return level('blocked_by_host', 'omp_plugin_introspection_unavailable', 'OMP model-independent integration', [...checks, check('omp_registration', 'blocked_by_host', 'OMP plugin doctor returned an unsupported response.')]);
+  const plugin = plugins.find(item => item?.name === 'plugin:omp-spectre');
+  if (!plugin) return level('blocked_by_host', 'omp_spectre_not_registered', 'OMP model-independent integration', [...checks, check('omp_registration', 'blocked_by_host', 'The active OMP profile has no registered SPECTRE plugin.')]);
+  const installedVersion = typeof plugin.message === 'string' && plugin.message.startsWith('v') ? plugin.message.slice(1).split(' ')[0] : null;
+  if (plugin.status !== 'ok' || installedVersion !== packageManifest.version) {
+    return level('failed', 'omp_spectre_registration_invalid', 'OMP model-independent integration', [...checks, check('omp_registration', 'failed', 'The registered SPECTRE plugin is unhealthy or has a different version.', { installed_version: installedVersion })]);
+  }
+  checks.push(check('omp_registration', 'passed', 'The active OMP profile loaded the expected SPECTRE version.', { version: installedVersion }));
+
+  const rendered = inspect(['render-system']);
+  if (rendered.error || rendered.status !== 0) return level('blocked_by_host', 'omp_tool_discovery_unavailable', 'OMP model-independent integration', [...checks, check('omp_tools', 'blocked_by_host', 'OMP could not render the active tool registry.')]);
+  const tools = ['spectre_manage', 'spectre_lab'].filter(name => rendered.stdout?.includes(name));
+  if (tools.length !== 2) return level('failed', 'omp_spectre_tools_missing', 'OMP model-independent integration', [...checks, check('omp_tools', 'failed', 'OMP did not discover both SPECTRE tools.', { discovered_tools: tools })]);
+  checks.push(check('omp_tools', 'passed', 'OMP discovered both SPECTRE tools without model inference.', { tools }));
+  return level('passed', null, 'OMP model-independent registration and tool discovery', checks);
 }
 
 async function staticChecks() {
