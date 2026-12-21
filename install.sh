@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-MODE=plugin; PROJECT=""; DIAG_PROJECT=""; FORCE=0
+MODE=plugin; PROJECT=""; DIAG_PROJECT=""; FORCE=0; LEGACY_PATH=""
 while (($#)); do
  case "$1" in
    --plugin) MODE=plugin; shift;;
@@ -10,10 +10,15 @@ while (($#)); do
    --global-skill) MODE=global; shift;;
    --project-skill) MODE=project; PROJECT="${2:?missing project directory}"; shift 2;;
    --force) FORCE=1; shift;;
-   -h|--help) echo 'Usage: ./install.sh [--plugin|--diagnose [--project DIR]|--global-skill|--project-skill DIR] [--force]'; exit 0;;
+   --authorize-legacy-path) LEGACY_PATH="${2:?missing legacy installation path}"; shift 2;;
+   -h|--help) echo 'Usage: ./install.sh [--plugin [--authorize-legacy-path PATH]|--diagnose [--project DIR]|--global-skill|--project-skill DIR] [--force]'; exit 0;;
    *) echo "Unknown argument: $1" >&2; exit 2;;
  esac
 done
+if [[ -n "$LEGACY_PATH" && "$MODE" != plugin ]]; then
+ echo '--authorize-legacy-path is only valid with --plugin' >&2
+ exit 2
+fi
 if [[ "$MODE" == diagnose ]]; then
  if [[ -n "$DIAG_PROJECT" ]]; then node "$HERE/scripts/diagnose-install.mjs" --project "$DIAG_PROJECT"; else node "$HERE/scripts/diagnose-install.mjs"; fi
  exit $?
@@ -21,12 +26,14 @@ fi
 if [[ "$MODE" == plugin ]]; then
  NODE_BIN="$("$HERE/scripts/spectre-node-bootstrap.sh")"
  export PATH="$(dirname "$NODE_BIN"):$PATH"
- "$NODE_BIN" "$HERE/bin/spectre.mjs" install --source "$HERE"
+ install_args=(install --source "$HERE")
+ if [[ -n "$LEGACY_PATH" ]]; then install_args+=(--authorize-legacy-path "$LEGACY_PATH"); fi
+ "$NODE_BIN" "$HERE/bin/spectre.mjs" "${install_args[@]}"
  echo "--- Installation inventory (read-only) ---"
  "$NODE_BIN" "$HERE/scripts/diagnose-install.mjs" || true
  if command -v omp >/dev/null; then
   echo 'IMPORTANT: Quit running OMP instances and START A NEW OMP PROCESS to load the new extension.'
-  echo 'In new OMP: /spectre version (must say SPECTRE v3.0.0-rc.2); then /spectre doctor.'
+  echo 'In new OMP: /spectre version (must say SPECTRE v3.0.0-rc.3); then /spectre doctor.'
  else
   echo 'SPECTRE is installed in standalone mode. OMP plugin commands and tools are unavailable.'
  fi

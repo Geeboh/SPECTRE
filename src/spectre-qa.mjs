@@ -6,7 +6,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { createCapabilityReport, createCommandResult } from './contracts.mjs';
 import { spawnSync } from 'node:child_process';
 
-const QA_ENGINE_VERSION = '3.0.0-rc.2';
+const QA_ENGINE_VERSION = '3.0.0-rc.3';
 const ROOT = process.cwd();
 const DIR = resolve(ROOT, '.playwright-fast');
 const args = process.argv.slice(2);

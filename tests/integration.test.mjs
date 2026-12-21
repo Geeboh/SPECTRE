@@ -339,7 +339,7 @@ test('version: no project or model required', () => {
   try {
     const version = call(root, ['version']);
     assert.equal(version.status, 0, version.stderr);
-    assert.equal(version.stdout, 'SPECTRE QA engine v3.0.0-rc.2\n');
+    assert.equal(version.stdout, 'SPECTRE QA engine v3.0.0-rc.3\n');
     const doctor = call(root, ['doctor']);
     assert.equal(doctor.status, 0, doctor.stderr);
     assert.equal(JSON.parse(doctor.stdout).packageJsonPresent, false);
@@ -435,7 +435,7 @@ test('extension: uses Node runner and surfaces failed subprocesses as tool error
     assert.ok(tools.get('spectre_lab')?.execute, 'spectre_lab must register');
     const ctx = { cwd: root, ui: { notify: message => assert.match(message, /Use \/spectre/) } };
     const version = await tool.execute('manage-version', { action: 'version' }, undefined, undefined, ctx);
-    assert.match(version.content[0].text, /SPECTRE 3\.0\.0-rc\.2; QA engine v3\.0\.0-rc\.2/);
+    assert.match(version.content[0].text, /SPECTRE 3\.0\.0-rc\.3; QA engine v3\.0\.0-rc\.3/);
     assert.match(version.content[0].text, /src\/spectre-qa\.mjs/);
     await command.handler('version', ctx);
     assert.equal(messages, 1, 'the OMP command delegates as a user-authored message');

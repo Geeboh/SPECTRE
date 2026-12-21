@@ -178,7 +178,7 @@ for (let index = 0; index < iterations; index++) {
       encoding: 'utf8',
       maxBuffer: 1024 * 1024,
     });
-    if (result.status !== 0 || !result.stdout.includes('SPECTRE QA engine v3.0.0-rc.2')) {
+    if (result.status !== 0 || !result.stdout.includes('SPECTRE QA engine v3.0.0-rc.3')) {
       throw new Error(result.error?.message || `runner exited with ${result.status ?? result.signal ?? 'unknown status'}`);
     }
   }));

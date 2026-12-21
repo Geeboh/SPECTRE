@@ -27,7 +27,7 @@ test('M1 compatibility adapter preserves version and doctor results', () => {
   try {
     const version = call(adapter, ['version'], root);
     assert.equal(version.status, 0);
-    assert.equal(version.stdout, 'SPECTRE v3.0.0-rc.2; qa_engine=v3.0.0-rc.2\n');
+    assert.equal(version.stdout, 'SPECTRE v3.0.0-rc.3; qa_engine=v3.0.0-rc.3\n');
 
     const doctor = call(adapter, ['doctor'], root);
     const legacyDoctor = call(runner, ['doctor'], root);

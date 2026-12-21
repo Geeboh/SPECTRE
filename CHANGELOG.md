@@ -1,3 +1,10 @@
+# SPECTRE 3.0.0-rc.3 release candidate
+
+- Integrate the current main audit fixes with the recovered RC2 implementation and regression coverage.
+- Verify managed Node bootstrap against the pinned runtime with system Node/npm unavailable to the installer.
+- Verify private OMP profile registration and tool discovery; model-backed S3 remains unrun.
+- RC3 artifact qualification pending; no release tag or publication created.
+
 # SPECTRE 3.0.0-rc.2 release candidate
 
 - Fix public `spectre` launcher creation and verification during legacy migration; recover uncommitted activation without removing modified paths.

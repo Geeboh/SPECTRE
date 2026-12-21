@@ -8,8 +8,8 @@ import { join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { dashboardConfigPath, promotionRuntimePaths, readDashboardConfig } from './dashboard-auth.mjs';
 
-const PLUGIN_VERSION = '3.0.0-rc.2';
-const QA_ENGINE_VERSION = '3.0.0-rc.2';
+const PLUGIN_VERSION = '3.0.0-rc.3';
+const QA_ENGINE_VERSION = '3.0.0-rc.3';
 const script = fileURLToPath(new URL('./spectre-qa.mjs', import.meta.url));
 const actions = ['version', 'doctor', 'setup', 'plan', 'test', 'debug'] as const;
 const profiles = ['quick', 'smoke', 'affected', 'failed', 'matrix', 'full'] as const;

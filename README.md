@@ -1,6 +1,6 @@
-# SPECTRE 3.0.0-rc.2 — OMP browser QA and Live Lab
+  # SPECTRE 3.0.0-rc.3 — OMP browser QA and Live Lab
 
-> Published RC2 archive: Linux x86-64 prerelease. This checkout contains later development-source commits; its test results do not qualify or modify the published archive.
+> Published RC2 archive remains unchanged. This source targets the local RC3 candidate; its test results apply only where recorded in the RC3 checklist.
 
 SPECTRE is an OMP plugin, local browser QA engine and Live Lab. It requires Node.js 24 or later. The current user CLI is `bin/spectre.mjs`; the QA engine is `src/spectre-qa.mjs`.
 
@@ -18,17 +18,18 @@ From the project root, run `npm test` for unit, service, lifecycle, real-Chromiu
 
 ## Install status
 
-The published RC2 Linux x86-64 archive and checksum are listed in `docs/release-3.0.0-rc.2.md`. The archive remains unchanged. This development checkout includes source reconciliation after the release tag; validation below applies to the working source unless explicitly identified as artifact evidence.
+The published RC2 archive remains unchanged. This checkout targets the local RC3 candidate; see `docs/release-3.0.0-rc.3.md` for qualification status and artifacts.
 
-Use the documented artifact route for a clean install:
+The installer provisions the pinned Node runtime when needed, installs browser dependencies, registers the OMP extension, and verifies staged first use.
 
 ```bash
-node /absolute/path/to/spectre-3.0.0-rc.2/bin/spectre.mjs install --source /absolute/path/to/spectre-3.0.0-rc.2
+./install.sh --plugin
 ```
 
-For the documented v2.0.3 migration, authorize only the exact legacy installation path as shown in the release lifecycle guide. The local `spectre update --source <package-dir>` command stages and verifies a package before activation; if activation fails, it restores the previous generation and compatible state.
+Upgrade an installed SPECTRE with `spectre update --source /absolute/path/to/spectre-3.0.0-rc.3`.
+For v2.0.3 migration, run `./install.sh --authorize-legacy-path /absolute/path/to/omp-playwright-fast-v2.0.3` from the extracted RC3 directory.
 
-Ordinary `spectre uninstall` removes verified SPECTRE-owned components and preserves user data. Purge requires the separate exact confirmation described by `spectre uninstall --help`. Do not use the historical preview installer or removed `omp-playwright-fast` paths as current instructions.
+Run `spectre uninstall` to remove owned installation components and preserve user data. Purge requires the separate confirmation shown by `spectre uninstall --help`.
 
 ## Automatic adoption
 
