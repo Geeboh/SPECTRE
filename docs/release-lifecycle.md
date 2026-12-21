@@ -90,3 +90,18 @@ The archive-specific results above remain historical and apply only to the publi
 Private source-profile tests exercised v2.0.3-to-RC2 migration, repeat install, a same-version package update with a different source hash, injected failed-update rollback, and keep-data uninstall. The failed update restored the prior manifest and OMP registration. These were development-source package tests, not a newer versioned release-artifact upgrade or rollback.
 
 Doctor/selftest S0 passed; selftest S1 passed. S2 remained `blocked_by_host` because model-independent OMP introspection is unqualified; S3 was not run. No new release artifact or tag was published.
+
+## RC3 local candidate qualification (2026-12-21)
+
+- [x] Linux x86-64 final artifact: clean install with system Node/npm absent; pinned managed Node 26.15.0 acquired and integrity-checked.
+- [x] Linux x86-64 final artifact: repeat install keeps one generation and one OMP registration.
+- [x] Linux x86-64 final artifact: actual published RC2 archive upgrades to RC3 with dashboard configuration and SQLite state read back.
+- [x] Linux x86-64 final artifact: injected activation failure restores the RC2 launcher and OMP registration; configuration and state hashes remain unchanged.
+- [x] Linux x86-64 final artifact: subsequent RC3 upgrade, installed doctor/selftest S0/S1/S2, and data-preserving uninstall.
+- [x] Actual v2.0.3 plugin migrates through the RC3 bootstrap installer; prior actual settings/history migration evidence remains in the reconciliation ledger.
+
+Final local archive: `/tmp/spectre-qualification-20261221/spectre-3.0.0-rc.3-linux-x64.tar.gz`, 151434 bytes, SHA-256 `14bc76458a992ccb1e1cde016a8b77833332233ad1c6c660234a46bc81aa9d69`. Sidecar verifies with `sha256sum -c`.
+
+Source verification: `npm test` 194 total, 193 passed, 0 failed, 1 skipped; `npm run live-lab:test` 3/3 passed. OMP 19.8.6 plugin doctor and `render-system` confirmed `spectre_manage` and `spectre_lab`. S0/S1/S2 passed; S3 was not run. No model-backed S3 test is required by the existing lifecycle contract.
+
+Only Linux x86-64 is qualified. Other platforms and cross-device LAN behavior remain unqualified. The artifact and `v3.0.0-rc.3` tag remain unpublished.

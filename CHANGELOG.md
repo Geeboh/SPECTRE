@@ -1,9 +1,9 @@
 # SPECTRE 3.0.0-rc.3 release candidate
-
-- Integrate the current main audit fixes with the recovered RC2 implementation and regression coverage.
-- Verify managed Node bootstrap against the pinned runtime with system Node/npm unavailable to the installer.
-- Verify private OMP profile registration and tool discovery; model-backed S3 remains unrun.
-- RC3 artifact qualification pending; no release tag or publication created.
+- Integrates main audit fixes with recovered RC2 implementation; preserves all 16 audited regression cases.
+- Verifies pinned managed Node 26.15.0 while system Node/npm are absent from installer PATH.
+- Verifies actual OMP registration, tool discovery, and model-independent S2; model-backed S3 remains unrun.
+- Qualifies the exact Linux x86-64 RC3 artifact locally; it remains unpublished.
+- No tag or GitHub release exists; archive checksum and qualification evidence are in `docs/release-3.0.0-rc.3.md`.
 
 # SPECTRE 3.0.0-rc.2 release candidate
 
