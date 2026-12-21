@@ -10,8 +10,13 @@ Linux x86-64 release candidate. Not a GA release. The archive was built from an 
 
 ## Install
 
-Download and extract the archive. Replace both example paths with the extracted bundle path.
+Download the archive and its SHA-256 sidecar from the release page. Verify the archive before extracting or installing:
 
+```bash
+sha256sum -c spectre-3.0.0-rc.2-linux-x64.tar.gz.sha256
+```
+
+Keep both files in the current directory. Install only when the command reports `OK`. Replace both example paths below with the extracted bundle path.
 ```bash
 node /absolute/path/to/spectre-3.0.0-rc.2/bin/spectre.mjs install --source /absolute/path/to/spectre-3.0.0-rc.2
 ```
@@ -45,3 +50,9 @@ The artifact was tested on Linux x86-64 with Node.js 24.23.0 and OMP 19.7.0. Ins
 The bundled `./install.sh --plugin` path, public bootstrap acquisition, and managed Node download are unverified. Do not use that script as the verified install route. No broader OS support matrix is declared. Other targets are untested and unclaimed.
 
 Doctor S0 passed. S2 was blocked by the host's model-independent OMP introspection qualification. S1 and S3 did not run. Self-test S0/S1 and the real Chromium test passed. The release remains a prerelease.
+
+## Development-source reconciliation after publication (2026-12-21)
+
+The published archive and checksum above remain unchanged. Development commits `b29b31c`, `7fe5bbc` and `b199ac7` reconcile the later source checkout; the local `npm test` result (193 tests, 192 passed, one skipped) and `npm run live-lab:test` result (3 passed) apply only to that source checkout, not to the published RC2 archive.
+
+Private source-install/migration and same-version source-update checks are also development evidence, not artifact qualification. Doctor/selftest S2 remained `blocked_by_host`; S3 was not run. No new release artifact or tag was published.

@@ -24,29 +24,37 @@ Record evidence for every advertised target. Do not mark a gate complete without
 - [x] Linux x86-64 RC2 candidate: inject failure after registration and launcher activation; restore v2.0.3 and read back settings/history.
 - [x] Linux x86-64 RC2 candidate: ordinary uninstall retains settings, history, and an unknown-path sentinel.
 
-These are local candidate results, not published-target claims. No supported OS matrix is declared.
+These are local candidate results for the exact archive linked from the published RC2 prerelease page below. They are not claims about any other published or supported target. No supported OS matrix is declared.
 
 ## RC2 candidate evidence (2026-12-17)
 
-The unpublished Linux x86-64 archive is `.runtime/diagnostics/20261218-spectre-rc2-launcher/spectre-3.0.0-rc.2-linux-x64.tar.gz`, SHA-256 `67fee7066a9fd8889374d11499f778c01d688180f72a2a46d55e8574a42f1335`. Its sidecar verified. The original RC1 archive remains unchanged.
+The Linux x86-64 archive is `.runtime/diagnostics/20261218-spectre-rc2-launcher/spectre-3.0.0-rc.2-linux-x64.tar.gz`, SHA-256 `67fee7066a9fd8889374d11499f778c01d688180f72a2a46d55e8574a42f1335`. Its sidecar verified. The original RC1 archive remains unchanged.
 
 The exact artifact passed clean install, public version, selftest S0/S1, a real Chromium test, repeat install, v2.0.3 migration, injected pre-manifest rollback, and data-preserving uninstall in disposable HOME/XDG/OMP-profile roots. Public doctor exited 0 with S0 passed; S2 was `blocked_by_host`, while S1/S3 were `not_run`. Repeat install kept one RC2 OMP registration. Migration preserved `timeout: 17321`, Chromium project selection, and a unique history marker. Rollback restored v2.0.3 without manual repair. Uninstall retained project settings/history and an unknown-path sentinel byte-for-byte.
 
+The verified upgrade action is migration from v2.0.3 using the `install --authorize-legacy-path` command below. `spectre update --source PATH` is the in-place update route, but it was not exercised because no newer RC2 artifact exists. Rollback after an RC activation or SPECTRE database migration remains unverified.
+
 ## RC2 installation instructions
 
-Use these commands only with the extracted Linux x86-64 RC2 bundle.
+Use these commands only with the extracted Linux x86-64 RC2 bundle. Before extraction, verify the downloaded archive against the published SHA-256 sidecar:
+
+```bash
+sha256sum -c spectre-3.0.0-rc.2-linux-x64.tar.gz.sha256
+```
+
+The archive and sidecar must be in the current directory. A successful result names the archive and reports `OK`. Do not install if verification fails.
 
 - INSTALL: `node /absolute/path/to/spectre-3.0.0-rc.2/bin/spectre.mjs install --source /absolute/path/to/spectre-3.0.0-rc.2`
-- UPDATE from v2.0.3: `node /absolute/path/to/spectre-3.0.0-rc.2/bin/spectre.mjs install --source /absolute/path/to/spectre-3.0.0-rc.2 --authorize-legacy-path /absolute/path/to/omp-playwright-fast-v2.0.3`
+- UPGRADE from v2.0.3: `node /absolute/path/to/spectre-3.0.0-rc.2/bin/spectre.mjs install --source /absolute/path/to/spectre-3.0.0-rc.2 --authorize-legacy-path /absolute/path/to/omp-playwright-fast-v2.0.3`
 - UNINSTALL and retain user data: `spectre uninstall`
 
 The Linux x86-64 archive was tested with Node.js 24.23.0 and OMP 19.7.0. The commands need write access to the user's home and OMP profile. They do not need root. npm and Chromium dependencies were cached during testing.
 
-The public launcher, repeat install, migration from v2.0.3, rollback before RC2 manifest commit, first Chromium use, and data-preserving uninstall passed on the exact archive. The `spectre update --source PATH` path was not exercised because no newer RC2 artifact exists.
+The public launcher, repeat install, migration from v2.0.3, rollback before RC2 manifest commit, first Chromium use, and data-preserving uninstall passed on the exact archive. The `spectre update --source PATH` path was not exercised.
 
 The archive's `./install.sh --plugin` instructions, public bootstrap acquisition, and managed Node download are unverified. Use the commands above instead. Network and offline behavior are unverified. No supported OS matrix is declared; other targets are not claimed.
 
-The migration test does not prove rollback after RC activation or a SPECTRE database migration. Uninstall retained settings, history, and an unknown-path sentinel. The default `state.db` did not exist before the clean uninstall, so database-content retention remains unverified.
+Uninstall retained settings, history, and an unknown-path sentinel. The default `state.db` did not exist before the clean uninstall, so database-content retention remains unverified. No separate uninstall preview exists.
 
 ## Candidate source provenance
 
@@ -74,3 +82,11 @@ An isolated Linux x86_64 probe used Node.js 24.23.0, OMP 19.7.0, and the actual 
 The RC2 local-candidate results above supersede the earlier statement that no version 3 artifact evidence existed. Public bootstrap acquisition and managed Node download remain unverified. No supported OS matrix is declared, and no other target is claimed.
 
 The source commit was created after the archive build from the uncommitted package snapshot. The archive remains byte-for-byte unchanged at SHA-256 `67fee7066a9fd8889374d11499f778c01d688180f72a2a46d55e8574a42f1335`. The published checksum sidecar uses the archive's relative filename and verifies with `sha256sum -c`. The release branch is `release/spectre-3.0.0-rc.2`; upstream `main` remains unchanged. Public bootstrap and managed Node download remain unverified.
+
+## Later development-source verification (2026-12-21)
+
+The archive-specific results above remain historical and apply only to the published RC2 archive. Commits `b29b31c`, `7fe5bbc` and `b199ac7` changed the development source after publication; the archive hash and tag were not changed. Source-checkout `npm test` passed 192/193 tests (one skipped), and `npm run live-lab:test` passed 3/3. These results do not retroactively qualify the published artifact.
+
+Private source-profile tests exercised v2.0.3-to-RC2 migration, repeat install, a same-version package update with a different source hash, injected failed-update rollback, and keep-data uninstall. The failed update restored the prior manifest and OMP registration. These were development-source package tests, not a newer versioned release-artifact upgrade or rollback.
+
+Doctor/selftest S0 passed; selftest S1 passed. S2 remained `blocked_by_host` because model-independent OMP introspection is unqualified; S3 was not run. No new release artifact or tag was published.
