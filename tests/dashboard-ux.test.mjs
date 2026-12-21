@@ -14,8 +14,9 @@ test('M4 dashboard UX navigates overview, drilldowns, settings, and live session
     runs: () => [{ job_id: 'j_ux', state: 'queued', revision: 0, result: null }],
     evidence: () => ({ evidence_id: 'ev_ux', kind: 'console', summary: 'bounded evidence' }),
   });
-  const browser = await chromium.launch({ headless: true });
+  let browser;
   try {
+    browser = await chromium.launch({ headless: true });
     const context = await browser.newContext();
     const page = await context.newPage();
     await page.addInitScript(() => sessionStorage.setItem('spectre-role', 'administrator'));
@@ -46,11 +47,13 @@ test('M4 dashboard UX navigates overview, drilldowns, settings, and live session
     await assertEventually(page, () => page.getByText(/Saved at/).isVisible());
     await context.close();
   } finally {
-    await browser.close();
-    await dashboard.stop();
+    try {
+      await browser?.close();
+    } finally {
+      await dashboard.stop();
+    }
   }
 });
-
 async function assertEventually(page, check) {
   const deadline = Date.now() + 3000;
   while (Date.now() < deadline) {

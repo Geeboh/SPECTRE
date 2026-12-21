@@ -184,8 +184,13 @@ async function runSelfTest(staticResult, artifactDirectory) {
       record('css_candidate_reset', reset.computed.color === style.computed.color, 'Live CSS candidate patch reset to fixture baseline.', { color: reset.computed.color });
       await manager.setViewport(sessionId, { width: 390, height: 844, reduced_motion: true });
       const mobile = await manager.inspectComputedStyle(sessionId, '[data-testid="design-target"]');
-      const reduced = await manager.inspect(sessionId, 'dom');
       const viewport = manager.viewport(sessionId);
+      let reduced = await manager.inspect(sessionId, 'dom');
+      const deadline = Date.now() + 1000;
+      while (!reduced.body_text.includes('reduced') && Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 10));
+        reduced = await manager.inspect(sessionId, 'dom');
+      }
       record('responsive_reduced_motion', mobile.box?.width > 0 && mobile.box.width < style.box.width && viewport.reduced_motion && reduced.body_text.includes('reduced'), 'Mobile viewport and browser reduced-motion media state applied.', { bounds: mobile.box, reduced_motion: viewport.reduced_motion });
     }
     report.levels.S1 = level('passed', null, 'Real local SPECTRE browser/session and dashboard primitives', checks, evidence);

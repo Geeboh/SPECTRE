@@ -93,8 +93,8 @@ async function stop(handle) {
 test('dashboard help works through direct and spectre launchers', () => {
   const direct = spawnSync(process.execPath, [launcher, '--help'], { encoding: 'utf8' });
   assert.equal(direct.status, 0, direct.stderr);
-  assert.match(direct.stdout, /--insecure-lan/);
-  assert.match(direct.stdout, /bearer tokens are sent without TLS/);
+  assert.doesNotMatch(direct.stdout, /--insecure-lan/);
+  assert.match(direct.stdout, /Every non-loopback bind requires --tls-cert and --tls-key; plaintext LAN access is not supported/);
   assert.match(direct.stdout, /--tls-cert PATH/);
   assert.match(direct.stdout, /--tls-key PATH/);
   assert.match(direct.stdout, /HTTPS/);
@@ -103,7 +103,7 @@ test('dashboard help works through direct and spectre launchers', () => {
   const routed = spawnSync(process.execPath, [dispatcher, 'dashboard', '--help'], { encoding: 'utf8' });
   assert.equal(routed.status, 0, routed.stderr);
   assert.match(routed.stdout, /--config/);
-  assert.match(routed.stdout, /--insecure-lan/);
+  assert.doesNotMatch(routed.stdout, /--insecure-lan/);
   assert.match(routed.stdout, /--rotate-token/);
   assert.match(routed.stdout, /--tls-cert PATH/);
   assert.match(routed.stdout, /--tls-key PATH/);
@@ -157,13 +157,13 @@ test('dashboard launcher rejects TLS path errors before startup', async () => {
   }
 });
 
-test('dashboard launcher rejects insecure LAN with TLS flags', async () => {
+test('dashboard launcher rejects removed insecure LAN option before startup', async () => {
   const root = await mkdtemp(join(tmpdir(), 'spectre-dashboard-tls-conflict-'));
   try {
     const pair = await writeTlsPair(root);
     const result = spawnSync(process.execPath, [launcher, '--insecure-lan', '--tls-cert', pair.certPath, '--tls-key', pair.keyPath, '--config', join(root, 'auth.json'), '--data', join(root, 'state.db')], { encoding: 'utf8' });
     assert.equal(result.status, 1);
-    assert.match(result.stderr, /--insecure-lan cannot be used with TLS/);
+    assert.match(result.stderr, /unknown option --insecure-lan/);
     await assert.rejects(stat(join(root, 'auth.json')), { code: 'ENOENT' });
   } finally {
     await rm(root, { recursive: true, force: true });
@@ -178,7 +178,7 @@ test('dashboard launcher serves HTTPS with supplied certificate and key', async 
     handle = launch(['--tls-cert', pair.certPath, '--tls-key', pair.keyPath, '--config', join(root, 'auth.json'), '--data', join(root, 'state.db'), '--port', '0']);
     const ready = await handle.ready;
     assert.equal(ready.https, true);
-    assert.equal(ready.insecure_lan, false);
+    assert.equal(Object.hasOwn(ready, 'insecure_lan'), false);
     assert.equal(new URL(ready.url).protocol, 'https:');
     assert.match(ready.url, /^https:\/\/127\.0\.0\.1:\d+$/);
     const savedConfig = await readFile(join(root, 'auth.json'), 'utf8');
@@ -212,12 +212,12 @@ test('spectre dashboard streams readiness JSON and keeps running', async () => {
   }
 });
 
-test('LAN HTTP requires explicit insecure opt-in', async () => {
+test('LAN HTTP without TLS remains rejected', async () => {
   const root = await mkdtemp(join(tmpdir(), 'spectre-dashboard-lan-'));
   try {
     const result = spawnSync(process.execPath, [launcher, '--lan', '--host', '10.0.0.1', '--config', join(root, 'auth.json'), '--data', join(root, 'state.db')], { encoding: 'utf8' });
     assert.equal(result.status, 1);
-    assert.match(result.stderr, /non-loopback HTTP requires --insecure-lan/);
+    assert.match(result.stderr, /non-loopback binds require --tls-cert and --tls-key for HTTPS/);
     await assert.rejects(stat(join(root, 'auth.json')), { code: 'ENOENT' });
   } finally {
     await rm(root, { recursive: true, force: true });
@@ -265,7 +265,7 @@ test('dashboard launcher defaults state under XDG_STATE_HOME', async () => {
   }
 });
 
-test('dashboard launcher shares persistent state with its loopback service', async () => {
+test('dashboard launcher keeps loopback service mutations protected', async () => {
   const root = await mkdtemp(join(tmpdir(), 'spectre-dashboard-shared-store-'));
   const configPath = join(root, 'dashboard-auth.json');
   const dataPath = join(root, 'state.db');
@@ -287,18 +287,9 @@ test('dashboard launcher shares persistent state with its loopback service', asy
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ project_id: 'dashboard-shared-store' }),
     });
-    assert.equal(created.status, 201);
-    const session = await created.json();
-    const overview = await fetch(`${listening.url}/v1/overview`, {
-      headers: { authorization: `Bearer ${listening.token}` },
-    });
-    assert.equal(overview.status, 200);
-    assert.deepEqual(await overview.json(), {
-      schema_version: '1.0',
-      sessions: [{ session_id: session.session_id, state: 'created', revision: 0 }],
-      jobs: [],
-      truncated: false,
-    });
+    assert.equal(created.status, 401);
+    const serviceSessions = await fetch(`http://127.0.0.1:${listening.service_port}/v1/sessions`);
+    assert.deepEqual((await serviceSessions.json()).sessions, []);
   } finally {
     await stop(handle).catch(() => {});
     await rm(root, { recursive: true, force: true });

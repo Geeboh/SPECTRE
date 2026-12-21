@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, copyFileSync, rmSync, chmodSync, symlinkSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, copyFileSync, rmSync, chmodSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
@@ -8,9 +8,8 @@ import { test } from 'node:test';
 import * as nodeModule from 'node:module';
 
 const pluginRoot = resolve(import.meta.dirname, '..');
-const runner = resolve(pluginRoot, 'bin/pw-smart.mjs');
+const runner = resolve(pluginRoot, 'src/spectre-qa.mjs');
 const diagnostic = resolve(pluginRoot, 'scripts/diagnose-install.mjs');
-const legacyRunner = resolve(pluginRoot, 'skills/playwright-fast/scripts/pw-fast.sh');
 
 function fixture() {
   const dir = mkdtempSync(join(tmpdir(), 'omp-pwfast-test-'));
@@ -76,10 +75,10 @@ function gitFixture(root) {
   git(root, ['config', 'user.name', 'Test']);
 }
 
-test('M0 legacy help documents browser as setup-only', () => {
-  const result = spawnSync('bash', [legacyRunner, 'help'], { encoding: 'utf8' });
+test('SPECTRE QA help documents supported browser options', () => {
+  const result = spawnSync(process.execPath, [runner, '--help'], { encoding: 'utf8' });
   assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /--browser .*setup only/i);
+  assert.match(result.stdout, /--browser chromium\|firefox\|webkit\|all/);
 });
 
 test('M0 manager detection follows documented lockfile precedence', () => {
@@ -93,11 +92,12 @@ test('M0 manager detection follows documented lockfile precedence', () => {
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test('M0 legacy runner rejects unreasonable worker counts', () => {
+test('SPECTRE QA rejects unreasonable worker counts', () => {
   const root = fixture();
   try {
-    const result = spawnSync('bash', [legacyRunner, 'run', '--workers', '100000', '--dry-run'], { cwd: root, encoding: 'utf8' });
-    assert.notEqual(result.status, 0, result.stdout + result.stderr);
+    const result = call(root, ['setup', '--workers', '100000', '--dry-run']);
+    assert.equal(result.status, 2);
+    assert.match(result.stderr, /workers must be 1\.\.32/);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -197,6 +197,53 @@ test('M0 run: five concurrent runs keep distinct history evidence', async () => 
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+test('run: recovers lock left by a dead process', () => {
+  const root = fixture();
+  try {
+    const lock = join(root, '.playwright-fast/run.lock');
+    mkdirSync(lock, { recursive: true });
+    writeFileSync(join(lock, 'owner.json'), JSON.stringify({ pid: 2147483647, startedAt: new Date().toISOString() }));
+    const result = spawnSync(process.execPath, [runner, 'run', '--profile', 'affected'], { cwd: root, encoding: 'utf8', timeout: 1000 });
+    assert.equal(result.status, 0, result.error?.message || result.stderr);
+    assert.equal(JSON.parse(readFileSync(join(root, '.playwright-fast/last-run.json'), 'utf8')).exitCode, 0);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('run: removes a recovery claim abandoned by a dead process', () => {
+  const root = fixture();
+  try {
+    const lock = join(root, '.playwright-fast/run.lock');
+    const recovery = join(root, '.playwright-fast/run.lock.recovery');
+    mkdirSync(lock, { recursive: true });
+    mkdirSync(recovery);
+    writeFileSync(join(lock, 'owner.json'), JSON.stringify({ pid: 2147483647, startedAt: new Date().toISOString() }));
+    writeFileSync(join(recovery, 'owner.json'), JSON.stringify({ pid: 2147483647 }));
+    const result = spawnSync(process.execPath, [runner, 'run', '--profile', 'affected'], { cwd: root, encoding: 'utf8', timeout: 1000 });
+    assert.equal(result.status, 0, result.error?.message || result.stderr);
+    assert.equal(existsSync(recovery), false);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('run: removes artifacts for entries dropped from bounded history', () => {
+  const root = fixture();
+  try {
+    const runs = join(root, '.playwright-fast/runs');
+    mkdirSync(runs, { recursive: true });
+    const oldHistory = Array.from({ length: 100 }, (_, index) => {
+      const runId = `old-${index}`;
+      mkdirSync(join(runs, runId));
+      return { runId, console: `.playwright-fast/runs/${runId}/console.log`, samples: [] };
+    });
+    writeFileSync(join(root, '.playwright-fast/history.json'), JSON.stringify(oldHistory));
+    const result = call(root, ['run', '--profile', 'affected']);
+    assert.equal(result.status, 0, result.stderr);
+    const retained = JSON.parse(readFileSync(join(root, '.playwright-fast/history.json'), 'utf8'));
+    assert.equal(retained.length, 100);
+    assert.deepEqual(readdirSync(runs).sort(), retained.map(entry => entry.runId).sort());
+    assert.equal(JSON.parse(readFileSync(join(root, '.playwright-fast/last-run.json'), 'utf8')).exitCode, 0);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test('doctor: returns structured status without invoking a model or LLM', () => {
   const root = fixture();
   try {
@@ -292,54 +339,43 @@ test('version: no project or model required', () => {
   try {
     const version = call(root, ['version']);
     assert.equal(version.status, 0, version.stderr);
-    assert.match(version.stdout, /v2 runner v2\.0\.3/);
+    assert.equal(version.stdout, 'SPECTRE QA engine v3.0.0-rc.2\n');
     const doctor = call(root, ['doctor']);
     assert.equal(doctor.status, 0, doctor.stderr);
     assert.equal(JSON.parse(doctor.stdout).packageJsonPresent, false);
   } finally { rmSync(root, { recursive:true, force:true }); }
 });
 
-test('plugin install provisions missing dependencies before linking', () => {
-  const root = mkdtempSync(join(tmpdir(), 'omp-pwfast-link-'));
-  const plugin = join(root, 'plugin');
-  const commands = join(root, 'bin');
-  const log = join(root, 'commands.log');
+test('SPECTRE install rejects a missing package source without changing isolated state', () => {
+  const root = mkdtempSync(join(tmpdir(), 'spectre-install-arguments-'));
+  const dataHome = join(root, 'data');
   try {
-    mkdirSync(join(plugin, 'skills/playwright-fast'), { recursive: true });
-    mkdirSync(join(plugin, 'scripts'), { recursive: true });
-    mkdirSync(commands, { recursive: true });
-    copyFileSync(resolve(pluginRoot, 'install.sh'), join(plugin, 'install.sh'));
-    writeFileSync(join(plugin, 'scripts/diagnose-install.mjs'), '');
-    writeFileSync(join(commands, 'npm'), `#!/bin/sh\nprintf 'npm:%s\\n' "$*" >> "$COMMAND_LOG"\n`);
-    writeFileSync(join(commands, 'omp'), `#!/bin/sh\nprintf 'omp:%s\\n' "$*" >> "$COMMAND_LOG"\n`);
-    chmodSync(join(commands, 'npm'), 0o755);
-    chmodSync(join(commands, 'omp'), 0o755);
-    const result = spawnSync('bash', [join(plugin, 'install.sh'), '--plugin'], {
-      cwd: root, encoding: 'utf8', env: { ...process.env, PATH: `${commands}:${process.env.PATH}`, COMMAND_LOG: log },
+    const result = spawnSync(process.execPath, [resolve(pluginRoot, 'bin/spectre.mjs'), 'install'], {
+      cwd: root,
+      encoding: 'utf8',
+      env: { ...process.env, HOME: join(root, 'home'), XDG_DATA_HOME: dataHome, XDG_CONFIG_HOME: join(root, 'config'), XDG_STATE_HOME: join(root, 'state') },
     });
-    assert.equal(result.status, 0, result.stderr);
-    const calls = readFileSync(log, 'utf8').trim().split('\n');
-    assert.equal(calls[0], `npm:--prefix ${plugin} ci --ignore-scripts`);
-    assert.equal(calls[1], `omp:plugin link ${plugin}`);
-    assert.match(result.stdout, /plugin v3\.0\.0-preview\.1; runner v2\.0\.3/);
+    assert.equal(result.status, 2);
+    assert.match(result.stderr, /install requires --source/);
+    assert.equal(existsSync(dataHome), false);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test('install diagnostic identifies current and stale project plugin copies', () => {
+test('SPECTRE install diagnostic identifies current and stale project plugin copies', () => {
   const root = mkdtempSync(join(tmpdir(), 'omp-pwfast-install-'));
   const install = join(root, '.omp/plugins/node_modules');
   try {
     mkdirSync(install, {recursive:true});
-    symlinkSync(pluginRoot, join(install, 'omp-playwright-fast'));
+    symlinkSync(pluginRoot, join(install, 'omp-spectre'));
     const good = spawnSync(process.execPath, [diagnostic, '--project', root, '--json'], {
       cwd:root, encoding:'utf8', env:{...process.env,HOME:root,XDG_DATA_HOME:join(root,'xdg')},
     });
     assert.equal(good.status, 0, good.stderr);
     const report=JSON.parse(good.stdout);
     assert.equal(report.pluginCopies.length,1);
-    assert.equal(report.pluginCopies[0].version,'3.0.0-preview.1');
+    assert.equal(report.pluginCopies[0].version, JSON.parse(readFileSync(resolve(pluginRoot, 'package.json'), 'utf8')).version);
     assert.equal(report.issues.length,0,JSON.stringify(report.issues));
-    rmSync(join(install, 'omp-playwright-fast'));
+    rmSync(join(install, 'omp-spectre'));
     const stale=join(root,'old-plugin');
     mkdirSync(join(stale,'src'),{recursive:true});
     writeFileSync(join(stale,'package.json'),JSON.stringify({name:'omp-playwright-fast',version:'2.0.0'}));
@@ -366,48 +402,43 @@ test('M0 diagnostic rejects missing project values', () => {
 });
 
 test('extension: uses Node runner and surfaces failed subprocesses as tool errors', async (t) => {
-  // Test the real TypeScript extension without adding dependencies to the plugin.
-  // Node 24+ can strip erasable TS syntax; Node 20 and 22 are not advertised extension runtimes.
   if (typeof nodeModule.stripTypeScriptTypes !== 'function') {
     t.skip('Node 24+ is required for dependency-free TS extension integration tests');
     return;
   }
   const root = fixture();
-  const dynamicPlugin = mkdtempSync(join(tmpdir(), 'omp-pwfast-extension-'));
+  const dynamicPlugin = mkdtempSync(join(tmpdir(), 'spectre-extension-'));
+  const previousDelay = process.env.FAKE_DELAY_MS;
   try {
-    mkdirSync(join(dynamicPlugin, 'src'), {recursive:true});
-    mkdirSync(join(dynamicPlugin, 'bin'), {recursive:true});
-    copyFileSync(runner, join(dynamicPlugin, 'bin/pw-smart.mjs'));
+    mkdirSync(join(dynamicPlugin, 'src'), { recursive: true });
+    copyFileSync(runner, join(dynamicPlugin, 'src/spectre-qa.mjs'));
     copyFileSync(resolve(pluginRoot, 'src/contracts.mjs'), join(dynamicPlugin, 'src/contracts.mjs'));
+    copyFileSync(resolve(pluginRoot, 'src/dashboard-auth.mjs'), join(dynamicPlugin, 'src/dashboard-auth.mjs'));
     const typescript = readFileSync(resolve(pluginRoot, 'src/main.ts'), 'utf8');
-    // Deliberately do not invoke process.execPath from the extension itself.
     assert.ok(!typescript.includes('spawn(process.execPath'));
-    const transpiled = nodeModule.stripTypeScriptTypes(typescript, {mode:'strip'});
+    const transpiled = nodeModule.stripTypeScriptTypes(typescript, { mode: 'strip' });
     const extensionPath = join(dynamicPlugin, 'src/main.mjs');
     writeFileSync(extensionPath, transpiled);
     const { default: extension } = await import(pathToFileURL(extensionPath));
-    const chain = { optional() { return this; }, describe() { return this; }, min() { return this; }, max() { return this; }, int() {return this;} };
+    const chain = { optional() { return this; }, describe() { return this; }, min() { return this; }, max() { return this; }, int() { return this; } };
     const tools = new Map();
-    let tool = null;
     let command = null;
     let messages = 0;
     extension({
-      zod: { object: () => chain, enum: () => chain, number: () => chain, string: () => chain, boolean: () => chain },
-      registerTool: (x) => { tools.set(x.name, x); if (x.name === 'playwright_fast') tool = x; },
-      registerCommand: (name, x) => { assert.equal(name, 'pw-fast'); command = x; },
-      sendMessage: () => { messages++; },
+      zod: { object: () => chain, enum: () => chain, number: () => chain, string: () => chain, boolean: () => chain, array: () => chain },
+      registerTool: tool => tools.set(tool.name, tool),
+      registerCommand: (name, value) => { assert.equal(name, 'spectre'); command = value; },
+      sendMessage: message => { messages++; assert.match(message.content, /Use spectre_manage/); },
     });
-    assert.ok(tool?.execute, 'extension tool must register');
-    const spectreManage = tools.get('spectre_manage');
-    assert.ok(spectreManage?.execute, 'spectre_manage adapter must register');
-    const ctx = { cwd: root, ui: { notify: (message) => { assert.match(message, /v3\.0\.0-preview\.1/); assert.match(message, /runner v2\.0\.3/); } } };
-    const managedVersion = await spectreManage.execute('manage-version', { action: 'version' }, undefined, undefined, ctx);
-    assert.match(managedVersion.content[0].text, /Playwright Fast v2 runner v2\.0\.3/);
-    const version = await tool.execute('call-0', { action: 'version' }, undefined, undefined, ctx);
-    assert.match(version.content[0].text, /plugin v3\.0\.0-preview\.1; runnerVersion=v2\.0\.3/);
-    assert.match(version.content[0].text, /src\/main\.mjs/);
+    const tool = tools.get('spectre_manage');
+    assert.ok(tool?.execute, 'spectre_manage must register');
+    assert.ok(tools.get('spectre_lab')?.execute, 'spectre_lab must register');
+    const ctx = { cwd: root, ui: { notify: message => assert.match(message, /Use \/spectre/) } };
+    const version = await tool.execute('manage-version', { action: 'version' }, undefined, undefined, ctx);
+    assert.match(version.content[0].text, /SPECTRE 3\.0\.0-rc\.2; QA engine v3\.0\.0-rc\.2/);
+    assert.match(version.content[0].text, /src\/spectre-qa\.mjs/);
     await command.handler('version', ctx);
-    assert.equal(messages, 0, 'version command must not consume an LLM turn');
+    assert.equal(messages, 1, 'the OMP command delegates as a user-authored message');
     const setup = await tool.execute('call-setup', { action: 'setup', browser: 'all' }, undefined, undefined, ctx);
     assert.match(setup.content[0].text, /chromium,firefox,webkit/);
     const doctor = await tool.execute('call-1', { action: 'doctor', browser: 'chromium' }, undefined, undefined, ctx);
@@ -415,19 +446,18 @@ test('extension: uses Node runner and surfaces failed subprocesses as tool error
     const plan = await tool.execute('call-2', { action: 'plan', profile: 'affected', browser: 'chromium' }, undefined, undefined, ctx);
     assert.match(plan.content[0].text, /--project=chromium/);
     await assert.rejects(
-      () => tool.execute('call-3', { action: 'run', profile: 'affected' }, undefined, undefined, {
-        cwd: join(root, 'missing-project'),
-      }),
-      /Playwright Fast QA 'run' exited/,
+      () => tool.execute('call-3', { action: 'test', profile: 'affected' }, undefined, undefined, { cwd: join(root, 'missing-project') }),
+      /SPECTRE QA 'test' exited/,
     );
     process.env.FAKE_DELAY_MS = '200';
     const controller = new AbortController();
-    const pending = tool.execute('call-cancel', { action: 'run', profile: 'affected' }, controller.signal, undefined, ctx);
+    const pending = tool.execute('call-cancel', { action: 'test', profile: 'affected' }, controller.signal, undefined, ctx);
     setTimeout(() => controller.abort(), 20);
     await assert.rejects(pending, /canceled/i);
-    delete process.env.FAKE_DELAY_MS;
   } finally {
-    rmSync(root, {recursive:true, force:true});
-    rmSync(dynamicPlugin, {recursive:true, force:true});
+    if (previousDelay === undefined) delete process.env.FAKE_DELAY_MS;
+    else process.env.FAKE_DELAY_MS = previousDelay;
+    rmSync(root, { recursive: true, force: true });
+    rmSync(dynamicPlugin, { recursive: true, force: true });
   }
 });

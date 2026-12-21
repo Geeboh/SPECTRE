@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -8,9 +8,11 @@ import { createDashboardConfig, writeDashboardConfig } from '../src/dashboard-au
 import { PersistentStore } from '../src/storage.mjs';
 
 const cli = resolve(import.meta.dirname, '../bin/spectre.mjs');
+const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
 
 function run(args, cwd, env = process.env) {
-  return spawnSync(process.execPath, [cli, ...args], { cwd, env, encoding: 'utf8' });
+  const isolated = { ...env, HOME: cwd, XDG_STATE_HOME: join(cwd, 'state'), XDG_DATA_HOME: join(cwd, 'data'), XDG_CONFIG_HOME: join(cwd, 'config') };
+  return spawnSync(process.execPath, [cli, ...args], { cwd, env: isolated, encoding: 'utf8' });
 }
 
 test('spectre status leaves missing config and data paths absent', () => {
@@ -21,7 +23,8 @@ test('spectre status leaves missing config and data paths absent', () => {
     const result = run(['status', '--json', '--config', config, '--data', data], root);
     assert.equal(result.status, 0, result.stderr);
     assert.deepEqual(JSON.parse(result.stdout), {
-      schema_version: '1.0', status: 'not_configured', version: '3.0.0-preview.1',
+      schema_version: '1.0', status: 'not_configured', version,
+      lifecycle: { state: 'not_installed', status: 'unavailable', next_step: null },
       config: { present: false, bind: null, credential_roles: [] },
       data: { present: false, integrity: null, record_counts: { session: 0, job: 0 } },
       service: { mode: 'not_started' },
@@ -103,7 +106,7 @@ test('spectre status help and concise human output work', () => {
     assert.equal(help.stderr, '');
     const status = run(['status', '--config', join(root, 'absent-config'), '--data', join(root, 'absent-data')], root);
     assert.equal(status.status, 0, status.stderr);
-    assert.equal(status.stdout, 'SPECTRE not_configured; config=missing; data=missing; service=not_started\n');
+    assert.equal(status.stdout, 'SPECTRE not_configured; config=missing; data=missing; lifecycle=not_installed; service=not_started\n');
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
