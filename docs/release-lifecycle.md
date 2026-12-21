@@ -100,7 +100,7 @@ Doctor/selftest S0 passed; selftest S1 passed. S2 remained `blocked_by_host` bec
 - [x] Linux x86-64 final artifact: subsequent RC3 upgrade, installed doctor/selftest S0/S1/S2, and data-preserving uninstall.
 - [x] Actual v2.0.3 plugin migrates through the RC3 bootstrap installer; prior actual settings/history migration evidence remains in the reconciliation ledger.
 
-Final local archive: `/tmp/spectre-qualification-20261221/spectre-3.0.0-rc.3-linux-x64.tar.gz`, 151434 bytes, SHA-256 `14bc76458a992ccb1e1cde016a8b77833332233ad1c6c660234a46bc81aa9d69`. Sidecar verifies with `sha256sum -c`.
+Final local archive: `/tmp/spectre-qualification-20261221/spectre-3.0.0-rc.3-linux-x64.tar.gz`, 153496 bytes, SHA-256 `cb8848827949817f331643af105b915c0dee7a0ec5553c236f8b9770a9637ad2`. Its adjacent sidecar uses the relative archive filename and verifies with `sha256sum -c`.
 
 Source verification: `npm test` 194 total, 193 passed, 0 failed, 1 skipped; `npm run live-lab:test` 3/3 passed. OMP 19.8.6 plugin doctor and `render-system` confirmed `spectre_manage` and `spectre_lab`. S0/S1/S2 passed; S3 was not run. No model-backed S3 test is required by the existing lifecycle contract.
 
