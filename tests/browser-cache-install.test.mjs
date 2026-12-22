@@ -1,14 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { spawn, spawnSync } from 'node:child_process';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { PersistentStore } from '../src/storage.mjs';
 import { startSelfTestFixture } from '../src/selftest/fixture-server.mjs';
 
 const packageRoot = resolve(import.meta.dirname, '..');
 
-test('clean install and failed update retain generation-owned Chromium cache', { timeout: 360_000 }, async () => {
+test('clean install, public update, rollback, and idempotent update preserve generation-owned Chromium', { timeout: 720_000 }, async () => {
   const root = mkdtempSync(join(tmpdir(), 'spectre-browser-cache-install-'));
   const home = join(root, 'home');
   mkdirSync(home, { recursive: true, mode: 0o700 });
@@ -39,6 +40,14 @@ test('clean install and failed update retain generation-owned Chromium cache', {
     const roots = readdirSync(generations).filter(name => !name.startsWith('.'));
     assert.equal(roots.length, 1);
     const installRoot = join(generations, roots[0]);
+    const stateDb = join(state, 'spectre', 'state.db');
+    const store = new PersistentStore(stateDb);
+    store.put('session', 'upgrade-fixture', { session_id: 'upgrade-fixture', state: 'preserved' });
+    store.close();
+    const configFile = join(config, 'spectre', 'dashboard-auth.json');
+    mkdirSync(dirname(configFile), { recursive: true });
+    writeFileSync(configFile, `${JSON.stringify({ credentials: [{ id: 'fixture', role: 'administrator', token_hash: `sha256:${'0'.repeat(64)}`, enabled: true, created_at: '2026-01-01T00:00:00.000Z' }] })}\n`);
+    const originalConfig = readFileSync(configFile);
     const marker = JSON.parse(readFileSync(join(installRoot, '.spectre-generation.json'), 'utf8'));
     const cachePath = join(installRoot, 'browser-cache');
     const cacheReceipt = JSON.parse(readFileSync(join(cachePath, '.spectre-browser-cache.json'), 'utf8'));
@@ -52,6 +61,7 @@ test('clean install and failed update retain generation-owned Chromium cache', {
     assert.equal(statSync(join(cachePath, '.spectre-browser-cache.json')).mode & 0o777, 0o600);
 
     const installedCli = join(installRoot, 'bin/spectre.mjs');
+    const publicLauncher = join(home, '.local', 'bin', 'spectre');
     const selftest = spawnSync(process.execPath, [installedCli, 'selftest', '--json'], {
       cwd: consumer, env, encoding: 'utf8', timeout: 120_000, maxBuffer: 4 * 1024 * 1024,
     });
@@ -64,6 +74,11 @@ test('clean install and failed update retain generation-owned Chromium cache', {
     const browserCheck = selftestReport.levels.S1.checks.find(check => check.id === 'browser_dom');
     assert.equal(browserCheck.browser_version, cacheReceipt.browserVersion);
     assert.equal(selftestReport.inference_requests, 0);
+    const doctor = spawnSync(process.execPath, [installedCli, 'doctor', '--json'], {
+      cwd: consumer, env, encoding: 'utf8', timeout: 120_000, maxBuffer: 4 * 1024 * 1024,
+    });
+    assert.equal(doctor.status, 0, doctor.stderr || doctor.stdout);
+    assert.equal(JSON.parse(doctor.stdout).operation, 'doctor');
     const plan = spawnSync(process.execPath, [installedCli, 'plan', '--profile', 'smoke', '--browser', 'chromium', '--dry-run'], {
       cwd: consumer, env, encoding: 'utf8', timeout: 30_000, maxBuffer: 1024 * 1024,
     });
@@ -110,15 +125,74 @@ test('clean install and failed update retain generation-owned Chromium cache', {
     writeFileSync(join(updateSource, 'package-lock.json'), readFileSync(join(packageRoot, 'package-lock.json')), { flag: 'wx' });
     const readmePath = join(updateSource, 'README.md');
     writeFileSync(readmePath, `${readFileSync(readmePath, 'utf8')}\\nPrivate cache rollback fixture.\\n`);
+    const incompatibleSource = join(root, 'incompatible-source');
+    mkdirSync(join(incompatibleSource, 'bin'), { recursive: true });
+    const incompatibleManifest = JSON.parse(readFileSync(join(updateSource, 'package.json'), 'utf8'));
+    incompatibleManifest.spectre.updateContract.minimumLauncherVersion = '3.0.0-rc.5';
+    writeFileSync(join(incompatibleSource, 'package.json'), JSON.stringify(incompatibleManifest));
+    writeFileSync(join(incompatibleSource, 'package-lock.json'), readFileSync(join(updateSource, 'package-lock.json')));
+    writeFileSync(join(incompatibleSource, 'bin', 'spectre.mjs'), readFileSync(join(updateSource, 'bin', 'spectre.mjs')));
+    const incompatibleInstall = spawnSync(publicLauncher, ['install', '--source', incompatibleSource], {
+      cwd: consumer, env, encoding: 'utf8', timeout: 30_000, maxBuffer: 1024 * 1024,
+    });
+    assert.notEqual(incompatibleInstall.status, 0);
+    assert.match(incompatibleInstall.stderr, /requires SPECTRE launcher 3\.0\.0-rc\.5 or later/);
+    assert.deepEqual(readdirSync(generations).filter(name => !name.startsWith('.')), [roots[0]]);
+    const brokenSource = join(root, 'broken-source');
+    cpSync(updateSource, brokenSource, { recursive: true });
+    const brokenManifest = JSON.parse(readFileSync(join(updateSource, 'package.json'), 'utf8'));
+    delete brokenManifest.dependencies.playwright;
+    writeFileSync(join(brokenSource, 'package.json'), JSON.stringify(brokenManifest));
+    const failedStaging = spawnSync(publicLauncher, ['update', '--source', brokenSource], {
+      cwd: consumer, env, encoding: 'utf8', timeout: 120_000, maxBuffer: 4 * 1024 * 1024,
+    });
+    assert.notEqual(failedStaging.status, 0);
+    assert.match(`${failedStaging.stdout}\n${failedStaging.stderr}`, /missing its required Playwright dependency/);
+    assert.deepEqual(readdirSync(generations).filter(name => !name.startsWith('.')), [roots[0]]);
 
-    const failedUpdate = spawnSync(process.execPath, [installedCli, 'install', '--source', updateSource], {
+    const failedUpdate = spawnSync(publicLauncher, ['update', '--source', updateSource], {
       cwd: consumer, env: { ...env, SPECTRE_TEST_FAIL_ACTIVATION: '1' }, encoding: 'utf8', timeout: 300_000, maxBuffer: 4 * 1024 * 1024,
     });
     assert.notEqual(failedUpdate.status, 0, failedUpdate.stdout);
-    assert.match(`${failedUpdate.stdout}\\n${failedUpdate.stderr}`, /activation failed by test request/);
+    assert.match(`${failedUpdate.stdout}\n${failedUpdate.stderr}`, /activation failed by test request/);
     assert.deepEqual(readFileSync(join(installRoot, 'browser-cache', '.spectre-browser-cache.json')), oldCacheReceipt);
-    const remainingGenerations = readdirSync(generations).filter(name => !name.startsWith('.'));
-    assert.deepEqual(remainingGenerations, [roots[0]]);
+    assert.deepEqual(readdirSync(generations).filter(name => !name.startsWith('.')), [roots[0]]);
+
+    const interruptedUpdate = spawnSync(publicLauncher, ['update', '--source', updateSource], {
+      cwd: consumer, env: { ...env, SPECTRE_TEST_CRASH_AFTER_JOURNAL: '1' }, encoding: 'utf8', timeout: 300_000, maxBuffer: 4 * 1024 * 1024,
+    });
+    assert.equal(interruptedUpdate.status, 86, interruptedUpdate.stderr || interruptedUpdate.stdout);
+    assert.equal(existsSync(join(state, 'spectre', 'lifecycle-journal.json')), true);
+    const retriedUpdate = spawnSync(publicLauncher, ['update', '--source', updateSource], {
+      cwd: consumer, env, encoding: 'utf8', timeout: 300_000, maxBuffer: 4 * 1024 * 1024,
+    });
+    assert.equal(retriedUpdate.status, 0, retriedUpdate.stderr || retriedUpdate.stdout);
+    assert.match(readFileSync(join(state, 'spectre', 'lifecycle-history.jsonl'), 'utf8'), /incoming_lifecycle_handoff_verified/);
+    assert.equal(existsSync(join(state, 'spectre', 'lifecycle-journal.json')), false);
+    const installedAfterUpdate = JSON.parse(readFileSync(join(state, 'spectre', 'lifecycle.json'), 'utf8'));
+    assert.equal(installedAfterUpdate.version, JSON.parse(readFileSync(join(updateSource, 'package.json'), 'utf8')).version);
+    assert.notEqual(installedAfterUpdate.installRoot, installRoot);
+    assert.deepEqual(readFileSync(configFile), originalConfig);
+    const reopened = new PersistentStore(stateDb);
+    assert.deepEqual(reopened.get('session', 'upgrade-fixture'), { session_id: 'upgrade-fixture', state: 'preserved' });
+    reopened.close();
+    assert.deepEqual(readFileSync(join(installRoot, 'browser-cache', '.spectre-browser-cache.json')), oldCacheReceipt);
+    const generationCount = readdirSync(generations).filter(name => !name.startsWith('.')).length;
+
+    const repeatedUpdate = spawnSync(publicLauncher, ['update', '--source', updateSource], {
+      cwd: consumer, env, encoding: 'utf8', timeout: 120_000, maxBuffer: 4 * 1024 * 1024,
+    });
+    assert.equal(repeatedUpdate.status, 0, repeatedUpdate.stderr || repeatedUpdate.stdout);
+    assert.equal(readdirSync(generations).filter(name => !name.startsWith('.')).length, generationCount);
+    const removed = spawnSync(publicLauncher, ['uninstall', '--keep-data'], {
+      cwd: consumer, env, encoding: 'utf8', timeout: 120_000, maxBuffer: 4 * 1024 * 1024,
+    });
+    assert.equal(removed.status, 0, removed.stderr || removed.stdout);
+    assert.equal(existsSync(publicLauncher), false);
+    assert.deepEqual(readFileSync(configFile), originalConfig);
+    const retainedStore = new PersistentStore(stateDb);
+    assert.deepEqual(retainedStore.get('session', 'upgrade-fixture'), { session_id: 'upgrade-fixture', state: 'preserved' });
+    retainedStore.close();
   } finally {
     await fixture?.stop();
     rmSync(root, { recursive: true, force: true });

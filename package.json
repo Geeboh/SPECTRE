@@ -25,9 +25,20 @@
     "scripts/spectre-node-bootstrap.sh",
     "scripts/benchmark-m3.mjs"
   ],
-  "engines": {
-    "node": ">=24"
-  },
+ "engines": {
+  "node": ">=24"
+ },
+ "spectre": {
+  "updateContract": {
+   "schemaVersion": 1,
+   "minimumLauncherVersion": "3.0.0-rc.4",
+   "platform": "linux-x64",
+   "requiredNodeMajor": 24,
+   "lockfileVersion": 3,
+   "provenance": "npm-pack-sha512",
+   "entrypoint": "bin/spectre.mjs"
+  }
+ },
   "scripts": {
     "test": "node --test --test-concurrency=1 tests/*.test.mjs",
     "lab": "node tests/live-lab/server.mjs",

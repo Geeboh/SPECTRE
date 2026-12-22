@@ -51,6 +51,8 @@ The published archive SHA-256 is `cb8848827949817f331643af105b915c0dee7a0ec5553c
 
 For an existing installation, run `./install.sh --plugin` from the verified candidate directory; it stages and verifies a new generation and its private Chromium cache before activation.
 For v2.0.3 migration, run `./install.sh --authorize-legacy-path /absolute/path/to/omp-playwright-fast-v2.0.3` from the extracted RC3 directory.
+
+RC3 public updater cannot provision RC4-owned Chromium cache or dispatch corrected lifecycle. One-time RC3 migration: enter verified corrected RC4 package directory and run `./install.sh --plugin`. Corrected RC4 `spectre update --source /absolute/path/to/verified-candidate` validates npm package integrity, lockfile, Node 24+, Linux x64, and minimum launcher version before incoming-lifecycle handoff; SPECTRE's existing transaction handles staging and rollback. RC3-to-RC4 public update unsupported; use installer once.
 ## Automatic adoption
 
 
