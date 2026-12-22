@@ -1,4 +1,4 @@
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { constants } from 'node:fs';
 import { link, lstat, mkdir, open, rename, rm, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
@@ -92,6 +92,18 @@ export function rotateDashboardConfig(config) {
     }),
     token,
   };
+}
+export function addDashboardOperatorCredential(config) {
+  const current = validateDashboardConfig(config);
+  if (current.credentials.some(credential => credential.role === 'operator')) {
+    throw new Error('operator dashboard credential already exists; refusing to overwrite it');
+  }
+  const credential = createDashboardCredential({
+    id: randomUUID(),
+    role: 'operator',
+    token: randomBytes(32).toString('hex'),
+  });
+  return validateDashboardConfig({ ...current, credentials: [...current.credentials, credential] });
 }
 
 export function credentialForDashboardToken(credentials, token) {

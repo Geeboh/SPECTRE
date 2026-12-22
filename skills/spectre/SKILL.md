@@ -38,6 +38,7 @@ SPECTRE provides browser QA and Live Lab through one OMP plugin.
 - Dashboard page pixels are authenticated, session-scoped data. Do not make them public or expose raw CDP access.
 - When status reports an unverified service registry, use `spectre service-registry recover-empty --json` only for a receipt-only device mismatch with no active service, lifecycle transaction, or listener. Recovery preserves the receipt backup and refuses ambiguous or non-empty state. Then use `spectre dashboard`.
 - If Live Lab reports missing dashboard auth, check `spectre status`. Use `spectre dashboard` only when no service is active or ambiguous; use registry recovery only when its strict receipt-only checks pass. Preserve unclear config and data. Treat any first-start operator token as a secret.
+- If native Lab reports no operator credential, use `spectre dashboard --provision-operator` only with an existing valid config. It preserves administrator and other credentials, prints no token, refuses an existing operator, and requires dashboard restart to load the role.
 
 ## Verification
 
