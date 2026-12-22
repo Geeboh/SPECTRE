@@ -5,7 +5,7 @@ import { dirname, resolve } from 'node:path';
 
 const args = process.argv.slice(2);
 const command = args.shift() || 'version';
-const mapping = { version: 'version', doctor: 'doctor', setup: 'setup', plan: 'plan', test: 'run', debug: 'debug' };
+const mapping = { version: 'version', doctor: 'doctor', setup: 'setup', plan: 'plan', test: 'run', explore: 'explore', debug: 'debug' };
 const isStatus = command === 'status';
 const isProductDiagnostics = command === 'selftest' || (command === 'doctor' && args.includes('--json'));
 const isDashboard = command === 'dashboard' || command === 'lab';
@@ -36,6 +36,26 @@ if (isDashboard) {
     process.exitCode = 1;
   });
   child.once('exit', code => { process.exitCode = code ?? 1; });
+} else if (action === 'explore' || (action === 'run' && args.includes('--mode') && args.includes('managed'))) {
+  const child = spawn(process.execPath, [runner, ...forwardedArgs], { cwd: process.cwd(), stdio: 'inherit' });
+  const stopChild = signal => child.kill(signal);
+  const onSigint = () => stopChild('SIGINT');
+  const onSigterm = () => stopChild('SIGTERM');
+  process.once('SIGINT', onSigint);
+  process.once('SIGTERM', onSigterm);
+  let finished = false;
+  const finish = code => {
+    if (finished) return;
+    finished = true;
+    process.off('SIGINT', onSigint);
+    process.off('SIGTERM', onSigterm);
+    process.exitCode = code ?? 1;
+  };
+  child.once('error', error => {
+    console.error(`ERROR: SPECTRE command failed: ${error.message}`);
+    finish(1);
+  });
+  child.once('close', code => finish(code));
 } else {
   const result = spawnSync(process.execPath, [runner, ...forwardedArgs], { cwd: process.cwd(), encoding: 'utf8' });
   if (result.stdout) process.stdout.write(result.stdout);

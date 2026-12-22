@@ -63,6 +63,9 @@ test('doctor reports static checks without starting browser services', () => {
     assert.ok(['unsupported', 'blocked_by_host'].includes(report.levels.S2.status));
     assert.equal(report.levels.S3.status, 'not_run');
     assert.deepEqual(report.artifacts, []);
+    assert.equal(report.managedExploratory.status, 'ready');
+    assert.equal(report.projectNative.ready, false);
+    assert.equal(report.projectNative.packageJsonPresent, false);
     assert.equal(existsSync(join(root, 'state')), false);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
@@ -87,10 +90,11 @@ esac
     const result = run(['doctor', '--json'], root, { ...cleanEnv(root), PATH: tools });
     assert.equal(result.status, 0, result.stderr || result.stdout);
     const report = JSON.parse(result.stdout);
-    assert.equal(report.levels.S2.status, 'passed');
+    assert.equal(report.levels.S2.status, 'blocked_by_host');
     assert.equal(report.levels.S2.checks.find(item => item.id === 'omp_registration').status, 'passed');
     assert.equal(report.levels.S2.checks.find(item => item.id === 'omp_tools').status, 'unsupported');
     assert.match(report.levels.S2.checks.find(item => item.id === 'omp_tools').summary, /structured tool-registry introspection/);
+    assert.equal(report.levels.S2.reason, 'omp_tool_registry_introspection_unsupported');
     assert.equal(report.levels.S3.status, 'not_run');
     assert.equal(report.inference_requests, 0);
     assert.equal(readFileSync(invoked, 'utf8'), '--version\nplugin doctor --json\n');
@@ -118,6 +122,7 @@ esac
     const report = JSON.parse(result.stdout);
     assert.equal(report.levels.S2.checks.find(item => item.id === 'omp_registration').status, 'passed');
     assert.equal(report.levels.S2.checks.find(item => item.id === 'omp_tools').status, 'unsupported');
+    assert.equal(report.levels.S2.status, 'blocked_by_host');
     assert.equal(readFileSync(invoked, 'utf8'), '--version\nplugin doctor --json\n');
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
@@ -179,6 +184,9 @@ test('selftest runs real local browser and dashboard checks with private evidenc
     const report = JSON.parse(result.stdout);
     assert.equal(report.operation, 'selftest');
     assert.equal(report.inference_requests, 0);
+    assert.equal(report.managedExploratory.status, 'ready');
+    assert.equal(report.projectNative.ready, false);
+    assert.equal(report.projectNative.packageJsonPresent, false);
     assert.equal(report.levels.S0.status, 'passed');
     assert.equal(report.levels.S1.status, 'passed');
     assert.equal(report.levels.S2.status, 'unsupported');
@@ -190,6 +198,9 @@ test('selftest runs real local browser and dashboard checks with private evidenc
     const artifactDir = report.artifacts.find(path => path.endsWith(report.run_id));
     const screenshot = report.artifacts.find(path => path.endsWith('fixture.png'));
     const log = report.artifacts.find(path => path.endsWith('selftest.log'));
+    assert.equal(report.managedExploratory.status, 'ready');
+    assert.equal(report.projectNative.ready, false);
+    assert.equal(report.projectNative.packageJsonPresent, false);
     const persistedReport = report.artifacts.find(path => path.endsWith('report.json'));
     assert.ok(artifactDir && screenshot && log && persistedReport);
     assert.ok(existsSync(screenshot));

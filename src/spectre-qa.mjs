@@ -5,13 +5,15 @@ import { resolve, relative } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { createCapabilityReport, createCommandResult } from './contracts.mjs';
 import { spawnSync } from 'node:child_process';
+import { createRequire } from 'node:module';
+const managedRequire = createRequire(import.meta.url);
 
 const QA_ENGINE_VERSION = '3.0.0-rc.3';
 const ROOT = process.cwd();
 const DIR = resolve(ROOT, '.playwright-fast');
 const args = process.argv.slice(2);
 const command = args.shift() || 'plan';
-const opts = { profile: 'affected', browser: 'chromium', base: 'HEAD', dryRun: false, withDeps: false, workers: null, lines: 80 };
+const opts = { profile: 'affected', browser: 'chromium', base: 'HEAD', dryRun: false, withDeps: false, workers: null, lines: 80, url: null, mode: null, interactions: [] };
 const validProfiles = ['quick', 'smoke', 'affected', 'failed', 'matrix', 'full'];
 const browsers = ['chromium', 'firefox', 'webkit', 'all'];
 function die(s) { console.error(`ERROR: ${s}`); process.exit(2); }
@@ -166,17 +168,26 @@ function impacts() {
   return { selection:[...direct],mode:'selected',reason:'changed test files',files:delta.files,tests };
 }
 function runGitInfo() { const status=git(['rev-parse','--is-inside-work-tree']); return status.status===0; }
-if (command === '--help' || command === '-h' || args.includes('--help') || args.includes('-h')) { console.log('SPECTRE version|doctor|setup|plan|test|debug --profile quick|smoke|affected|failed|matrix|full --browser chromium|firefox|webkit|all --workers N --base REF --lines N --dry-run --with-deps'); process.exit(0); }
+if (command === '--help' || command === '-h' || args.includes('--help') || args.includes('-h')) { console.log('SPECTRE version|doctor|setup|plan|test --mode managed --url URL [--click ACCESSIBLE_NAME]...|explore --url URL [--click ACCESSIBLE_NAME]...|debug --profile quick|smoke|affected|failed|matrix|full --browser chromium|firefox|webkit|all --workers N --base REF --lines N --dry-run --with-deps'); process.exit(0); }
 for (let i=0;i<args.length;i++) {
   const x = args[i];
-  if (['--profile','--browser','--workers','--base','--lines'].includes(x)) {
+  if (x === '--click') {
+    const accessibleName = args[++i];
+    if (!accessibleName || accessibleName.startsWith('--')) die('--click needs an accessible name');
+    if (!accessibleName.trim() || accessibleName.length > 256 || opts.interactions.length >= 5) die('--click accepts up to five accessible names of at most 256 characters');
+    opts.interactions.push({ action: 'click', accessible_name: accessibleName.trim() });
+    continue;
+  }
+  if (['--profile','--browser','--workers','--base','--lines','--url','--mode'].includes(x)) {
     if (i+1>=args.length) die(`${x} needs value`);
     const key = x.slice(2).replace(/-([a-z])/g, (_,s)=>s.toUpperCase()); opts[key] = args[++i];
   } else if (x==='--dry-run') opts.dryRun=true;
   else if (x==='--with-deps') opts.withDeps=true;
   else die(`unknown option ${x}`);
 }
-if (!['version','doctor','setup','plan','run','debug'].includes(command)) die('invalid command');
+if (!['version','doctor','setup','plan','run','explore','debug'].includes(command)) die('invalid command');
+if (opts.mode !== null && (command !== 'run' || opts.mode !== 'managed')) die('--mode managed is available only with test');
+if (opts.interactions.length && !(command === 'explore' || (command === 'run' && opts.mode === 'managed'))) die('--click is available only with explore or managed test');
 if (!validProfiles.includes(opts.profile)) die('invalid profile');
 if (!browsers.includes(opts.browser)) die('invalid browser');
 if (opts.workers != null && (!/^\d+$/.test(String(opts.workers)) || +opts.workers<1 || +opts.workers>32)) die('workers must be 1..32');
@@ -190,11 +201,39 @@ if (command === 'debug') {
   console.log(output || '(no console output captured)');
   process.exit(0);
 }
-if (!packagePresent && command !== 'doctor') die('run from the web project root (package.json missing)');
+if (!packagePresent && !['doctor', 'plan', 'explore'].includes(command) && !(command === 'run' && opts.mode === 'managed')) die('run from the web project root (package.json missing); use explore --url for managed exploratory QA');
 const pm = existsSync('pnpm-lock.yaml') ? 'pnpm' : existsSync('yarn.lock') ? 'yarn' : existsSync('bun.lock') || existsSync('bun.lockb') ? 'bun' : 'npm';
 const pw = resolve(ROOT, 'node_modules/.bin/playwright');
 const hasPW = existsSync(pw);
 const hasConfig = ['ts','js','mts','mjs','cts','cjs'].some(s => existsSync(`playwright.config.${s}`));
+function managedBrowserStatus() {
+  try {
+    const { chromium } = managedRequire('playwright');
+    const executablePath = chromium.executablePath();
+    return { status: existsSync(executablePath) ? 'ready' : 'browser_missing', owner: 'SPECTRE', executablePath };
+  } catch (error) {
+    return { status: 'unavailable', owner: 'SPECTRE', reason: String(error.message).slice(0, 256) };
+  }
+}
+const managedBrowser = managedBrowserStatus();
+async function executeManaged(mode, url, interactions = []) {
+  const controller = new AbortController();
+  let receivedSignal;
+  const onInterrupt = () => { receivedSignal = 'SIGINT'; controller.abort(); };
+  const onTerminate = () => { receivedSignal = 'SIGTERM'; controller.abort(); };
+  process.once('SIGINT', onInterrupt);
+  process.once('SIGTERM', onTerminate);
+  try {
+    const { runExploration, runManagedQA } = await import('./spectre-explore.mjs');
+    const report = mode === 'B'
+      ? await runManagedQA(url, { signal: controller.signal, interactions })
+      : await runExploration(url, { signal: controller.signal, interactions });
+    return { report, receivedSignal };
+  } finally {
+    process.off('SIGINT', onInterrupt);
+    process.off('SIGTERM', onTerminate);
+  }
+}
 const cpu = cpus().length || 2;
 const mem = Math.max(1, Math.floor(freemem() / (1.5 * 1024**3)));
 const workers = opts.workers ? +opts.workers : Math.max(1, Math.min(4, Math.max(1, cpu-1), mem));
@@ -203,14 +242,22 @@ const capabilities = createCapabilityReport({
   backendVersion: QA_ENGINE_VERSION,
   engine: opts.browser,
   features: {
+    explore: managedBrowser.status === 'ready' ? { support: 'supported', owner: 'SPECTRE' } : { support: 'unsupported', reason: managedBrowser.status },
+    managed_test: managedBrowser.status === 'ready' ? { support: 'supported', owner: 'SPECTRE' } : { support: 'unsupported', reason: managedBrowser.status },
     plan: { support: 'supported' },
     setup: { support: 'supported' },
-    run: hasPW && hasConfig ? { support: 'supported' } : { support: 'unsupported', reason: 'Playwright package or config is unavailable' },
+    run: hasPW && hasConfig ? { support: 'supported', mode: 'project-native' } : { support: 'unsupported', reason: 'Project-native Playwright package or config is unavailable' },
     affected_selection: { support: 'partial', reason: 'Application dependency closure is not trusted; source changes use fallback-all' },
   },
 });
 if (command==='doctor') {
-  console.log(JSON.stringify({ runnerVersion:QA_ENGINE_VERSION, root: ROOT, packageJsonPresent:packagePresent, packageManager:pm, playwrightInstalled:hasPW, configPresent:hasConfig, git:runGitInfo(), cpu, availableMemoryGiB:+(freemem()/1024**3).toFixed(1), suggestedWorkers:workers, capabilities },null,2)); process.exit(0);
+  console.log(JSON.stringify({ runnerVersion:QA_ENGINE_VERSION, root: ROOT, packageJsonPresent:packagePresent, packageManager:pm, playwrightInstalled:hasPW, configPresent:hasConfig, managedExploratory:managedBrowser, projectNative:{ready:hasPW && hasConfig, packageJsonPresent:packagePresent, playwrightInstalled:hasPW, configPresent:hasConfig}, git:runGitInfo(), cpu, availableMemoryGiB:+(freemem()/1024**3).toFixed(1), suggestedWorkers:workers, capabilities },null,2)); process.exit(0);
+}
+if (command==='explore') {
+  if (!opts.url) die('explore requires --url with an explicitly authorized HTTP(S) URL');
+  const { report, receivedSignal } = await executeManaged('A', opts.url, opts.interactions);
+  console.log(JSON.stringify(report, null, 2));
+  process.exit(report.status === 'passed' ? 0 : report.status === 'cancelled' ? (receivedSignal === 'SIGINT' ? 130 : 143) : 1);
 }
 if (command==='setup') {
   const add = pm==='pnpm'?['pnpm',['add','-D','@playwright/test']]:pm==='yarn'?['yarn',['add','-D','@playwright/test']]:pm==='bun'?['bun',['add','-d','@playwright/test']]:['npm',['install','--save-dev','@playwright/test']];
@@ -225,7 +272,26 @@ if (command==='setup') {
   const r=shell(pw,['install',...(opts.withDeps?['--with-deps']:[]),...engines],{stdio:'inherit'});
   process.exit(reportSubprocessFailure(r, 'Playwright browser install'));
 }
-if (!hasPW || !hasConfig) die('Playwright or config missing; run setup and configure playwright.config.* (v1 template available)');
+if (command==='plan' && (!hasPW || !hasConfig)) {
+  console.log(JSON.stringify({
+    runnerVersion: QA_ENGINE_VERSION,
+    mode: 'A',
+    action: 'explore',
+    available: managedBrowser.status === 'ready',
+    command: 'spectre explore --url <authorized-http(s)-url>',
+    managedExploratory: managedBrowser,
+    projectNative: { ready: false, packageJsonPresent: packagePresent, playwrightInstalled: hasPW, configPresent: hasConfig },
+    reason: 'No configured project-native Playwright suite is available; exploratory QA does not require consumer project dependencies or configuration.',
+  }, null, 2));
+  process.exit(managedBrowser.status === 'ready' ? 0 : 1);
+}
+if (command === 'run' && opts.mode === 'managed') {
+  if (!opts.url) die('test --mode managed requires --url with an explicitly authorized HTTP(S) URL');
+  const { report, receivedSignal } = await executeManaged('B', opts.url, opts.interactions);
+  console.log(JSON.stringify(report, null, 2));
+  process.exit(report.status === 'passed' ? 0 : report.status === 'cancelled' ? (receivedSignal === 'SIGINT' ? 130 : 143) : 1);
+}
+if (!hasPW || !hasConfig) die('no configured project-native Playwright suite; use explore --url for SPECTRE-managed exploratory QA or explicitly run setup for project-native tests');
 const impact=impacts();
 const profile=opts.profile;
 const selection=profile==='affected'?impact.selection:[];

@@ -9,13 +9,21 @@ SPECTRE provides browser QA and Live Lab through one OMP plugin.
 
 ## Browser QA
 
-- Use `/spectre doctor` to inspect the project and runtime.
-- Use `/spectre plan --profile affected` before a costly run.
-- Use `/spectre test --profile affected --browser chromium` for focused verification.
-- Use `/spectre setup --browser chromium` when project Playwright dependencies or browsers are missing. `--with-deps` can change OS packages and needs explicit approval.
-- Use `/spectre test --profile matrix` for configured browser projects. Confirm the project config includes Chromium, Firefox, and WebKit.
+- Use `/spectre doctor` to distinguish SPECTRE-managed exploratory readiness from optional project-native suite readiness.
+- In Mode C, use `/spectre plan --profile affected` before a costly project-native run.
+- In Mode C, use `/spectre test --profile affected --browser chromium` for project-native focused verification.
+- Use `/spectre setup --browser chromium` only when the user explicitly requests project-native Playwright setup. It may add dependencies to that project; never use it to enable exploratory QA.
+- In Mode C, use `/spectre test --profile matrix` only for configured native browser projects. Confirm the existing project config includes required engines.
 - Use `/spectre debug --lines 80` to inspect captured console output.
 - Prefer `spectre` CLI equivalents for repeatable shell workflows. Report skipped tests, selected scope, failures, and evidence paths accurately.
+
+## Browser QA modes
+
+- **Mode A (default):** use `/spectre explore <authorized-http(s)-url>` or `spectre explore --url URL`. SPECTRE-owned Playwright/Chromium and `BrowserSessionManager` inspect DOM, computed CSS/geometry, accessibility/control summaries, desktop/mobile, and bounded redacted console/network findings. Up to five `--click ACCESSIBLE_NAME` steps click unique discovered controls; arbitrary JavaScript and keyboard actions are not exposed.
+- **Mode B:** use `spectre test --mode managed --url URL` for the fixed SPECTRE-owned desktop/mobile content, geometry, and network checks. It uses private per-run XDG workspace and no consumer config/tests. It does not generate arbitrary suites; `selftest` is internal infrastructure diagnosis, not consumer Mode B.
+- **Mode C:** use `spectre test` only for a detected existing project-native suite. Preserve its config and dependencies. `setup` is opt-in and never overwrites project config.
+- `doctor` distinguishes managed exploratory readiness from optional project-native readiness. Missing native suite is not an error for Modes A/B.
+- Typed interactions accept up to five `click` steps by unique accessible name. No arbitrary JavaScript or keyboard input. See the operations guide for report fields and caps.
 
 ## Live Lab
 
@@ -27,6 +35,7 @@ SPECTRE provides browser QA and Live Lab through one OMP plugin.
 - Candidate agents may edit only their own CSS scratchpads. They must not edit shared application source. Use bounded sequential work when OMP `task` is unavailable. Only the integrator may promote accepted changes to source.
 - Promote only reviewed candidate CSS through the SPECTRE source-promotion flow. A fresh browser without injected styles must verify the resulting source.
 - Dashboard page pixels are authenticated, session-scoped data. Do not make them public or expose raw CDP access.
+- If Live Lab reports missing dashboard auth, check `spectre status`; use `spectre dashboard` for first startup only when no existing or ambiguous SPECTRE service is present. Preserve existing or unclear config, data, and services; do not repair their ownership receipt. Treat any first-start operator token as secret.
 
 ## Verification
 

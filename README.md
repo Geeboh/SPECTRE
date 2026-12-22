@@ -16,6 +16,21 @@ If the tools are missing, verify the active OMP profile and `omp plugin list --s
 
 From the project root, run `npm test` for unit, service, lifecycle, real-Chromium and integration checks. Run `npm run live-lab:test` for the recovered local Live Lab suite. These source-checkout results are not release-artifact qualification. Model-backed inference is not part of either command.
 
+## Browser QA modes
+
+SPECTRE owns its pinned Playwright dependency and managed browser. Unconfigured consumers do not need a `package.json`, npm install, `node_modules`, Playwright config, or test files for exploratory QA.
+
+- **Mode A (default):** `spectre explore --url URL` uses SPECTRE's managed browser for DOM, computed CSS/geometry, accessibility/control summaries, desktop/mobile screenshots, and bounded redacted console/network findings. Up to five `--click ACCESSIBLE_NAME` steps use unique discovered controls; arbitrary JavaScript and keyboard actions are not exposed.
+- **Mode B (managed consumer test):** `spectre test --mode managed --url URL` runs a fixed SPECTRE-owned set of desktop/mobile content, geometry, and network checks in private per-run XDG state. It does not create consumer config or test files, or generate arbitrary suites. `selftest` remains internal SPECTRE infrastructure diagnosis.
+- **Mode C (project-native):** `spectre test`/`plan` detect and preserve an existing project Playwright suite and config. `spectre setup` is an explicit opt-in for this mode only; it may install project test dependencies when requested.
+
+`spectre doctor` reports managed exploratory readiness separately from optional project-native readiness. No native suite is not a failure for Mode A or B.
+Mode A and managed Mode B accept up to five `--click ACCESSIBLE_NAME` steps, each resolving to one visible, enabled, uniquely named control. Mode A report fields and caps are listed in [`skills/spectre/references/OPERATIONS.md`](skills/spectre/references/OPERATIONS.md#mode-a-report).
+
+## Live Lab dashboard first startup
+
+`spectre_lab` requires initialized dashboard authentication. If it reports missing auth, check `spectre status` first. Use `spectre dashboard` for first-start initialization only when there is no existing or ambiguous SPECTRE service. If config, data, or service ownership is present or unclear, preserve it and do not start or repair a service. First startup creates SPECTRE-owned dashboard state and may print an operator token; treat it as a secret.
+
 ## Install
 
 Download and verify the published Linux x86-64 RC3 archive before extraction:

@@ -533,6 +533,12 @@ export class BrowserSessionManager extends EventEmitter {
       };
       page.on('request', request => recordNetwork({ kind: 'request', url: request.url().slice(0, MAX_TEXT), method: request.method(), resource_type: request.resourceType() }));
       page.on('response', response => recordNetwork({ kind: 'response', url: response.url().slice(0, MAX_TEXT), status: response.status() }));
+      page.on('requestfailed', request => recordNetwork({
+        kind: 'request_failed',
+        method: request.method(),
+        resource_type: request.resourceType(),
+        failure: request.failure()?.errorText?.slice(0, MAX_TEXT) ?? 'request failed',
+      }));
       item.networkEvents = networkEvents;
       Object.defineProperty(item, 'networkTruncated', { get: () => networkTruncated });
       await page.goto(target.href, { waitUntil: 'load', timeout: OPEN_TIMEOUT_MS });

@@ -11,13 +11,26 @@
 
 A project config may name browser projects differently. Check the config before requesting a matrix. A matrix run does not prove support for browsers absent from that config.
 
-## Install project test dependencies
+## Managed and project-native modes
 
-`setup` uses the existing lockfile manager. When multiple lockfiles exist, SPECTRE selects pnpm, then yarn, then bun, then npm. Resolve conflicting lockfiles in the project before setup.
+Mode A `explore --url` uses SPECTRE-owned Playwright/Chromium and `BrowserSessionManager`, with bounded accessibility/control summaries and redacted console/network findings. Optional `--click ACCESSIBLE_NAME` steps are capped at five and match a unique discovered control; no arbitrary JavaScript or keyboard action is exposed. Mode B `test --mode managed --url` runs the fixed SPECTRE-owned desktop/mobile content, geometry, and network checks in private per-run XDG state; it does not generate arbitrary suites. Neither mode requires or writes consumer package/config/test files. `selftest` is SPECTRE infrastructure diagnosis, not consumer Mode B.
 
-SPECTRE installs the Playwright package only when it is missing. Browser binaries share Playwright's operating-system cache. Install only the browsers required by the project. `--with-deps` may install privileged Linux packages and requires explicit approval.
+Mode C uses an existing project-native Playwright suite and config. SPECTRE does not overwrite either. `setup` is an explicit Mode C opt-in: it uses the project's existing lockfile manager and may add project dependencies only after the user requests setup. It does not create or replace a Playwright config.
 
-SPECTRE preserves the project's existing Playwright config. Add `webServer` there when tests need SPECTRE or another process to start the application. SPECTRE does not discover arbitrary application servers.
+`doctor` reports managed SPECTRE browser readiness separately from optional native suite readiness. Missing native dependencies/config do not block Modes A/B.
+
+## Mode A report
+
+`accessibility` contains `role_counts`, control counts (`count`, `visible`, `enabled`, `unnamed`, `kind_counts`), and `truncated`; labels are not returned. Control discovery is capped at 64.
+
+`console` contains `counts`, `error_count`, up to 10 redacted `errors` capped at 512 characters each, and `truncated`. `network` contains `request_count`, `response_status_counts`, `http_error_count`, up to 10 status-only `http_errors`, `request_failure_count`, up to 10 `request_failures` (`method`, `resource_type`, redacted `reason`, capped at 512 characters), and `truncated`.
+
+`interactions` contains up to five `{step, action, status, title, body_text}` results. Titles and post-click text are redacted and capped at 512 characters; failures include a bounded `reason` and `message`. Input supports only `{action: "click", accessible_name: ...}` and requires exactly one visible, enabled match. No arbitrary JavaScript or keyboard operation is accepted.
+Managed `explore` and `test --mode managed` forward SIGINT/SIGTERM to the owned runner. They return a cancelled report and exit 130/143 after cleanup; unverified cleanup reports failed and exits 1.
+
+## Dashboard first startup
+
+Live Lab requires dashboard authentication. If it is missing, check `spectre status`. Use `spectre dashboard` only for first startup when no existing or ambiguous SPECTRE service is present. Do not repair or replace existing config, data, credentials, or an unverified service registry. First startup can print an operator token; keep it private.
 
 ## Bound test concurrency
 

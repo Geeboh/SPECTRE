@@ -80,7 +80,7 @@ function s2Status() {
   }
   checks.push(check('omp_registration', 'passed', 'The active OMP profile loaded the expected SPECTRE version.', { version: installedVersion }));
   checks.push(check('omp_tools', 'unsupported', 'OMP does not expose structured tool-registry introspection.'));
-  return level('passed', null, 'OMP model-independent plugin registration', checks);
+  return level('blocked_by_host', 'omp_tool_registry_introspection_unsupported', 'OMP plugin registration is reported, but structured tool discovery is unavailable', checks);
 }
 
 async function staticChecks() {
@@ -166,7 +166,6 @@ async function runSelfTest(staticResult, artifactDirectory) {
     record('s0_static', staticResult.status === 'passed', 'Static release and local dependency checks passed.');
     fixture = await startSelfTestFixture();
     record('fixture_listener', fixture.server.listening && fixture.server.address()?.address === '127.0.0.1', 'Fixture listens on an ephemeral loopback port.', { origin: fixture.origin });
-
     const token = randomBytes(32).toString('base64url');
     const credentials = [createDashboardCredential({ id: `selftest-${report.run_id}`, role: 'operator', token })];
     dashboard = await startDashboard({ host: '127.0.0.1', port: 0, credentials });
@@ -180,6 +179,7 @@ async function runSelfTest(staticResult, artifactDirectory) {
 
     manager = new BrowserSessionManager();
     const opened = await manager.open({ engine: 'chromium', url: fixture.url, allowedOrigins: [fixture.origin], viewport: { width: 1280, height: 800 } });
+
     sessionId = opened.session_id;
     const dom = await manager.inspect(sessionId, 'dom');
     record('browser_dom', dom.body_text.includes('A sign worth reading') && dom.body_text.includes('LIMEN'), 'Real Chromium loaded expected fixture DOM.', { browser_version: opened.browser_version });
@@ -260,9 +260,30 @@ function recordCleanup(checks, id, passed, summary, logPath, details = {}) {
   appendLog(logPath, { check: id, status: passed ? 'passed' : 'failed', summary });
 }
 
+function nativeProjectReadiness() {
+  const projectRoot = resolve(process.cwd());
+  const packageJsonPresent = existsSync(join(projectRoot, 'package.json'));
+  const playwrightInstalled = existsSync(join(projectRoot, 'node_modules', '.bin', 'playwright'));
+  const configPresent = ['ts', 'js', 'mts', 'mjs', 'cts', 'cjs'].some(extension => existsSync(join(projectRoot, `playwright.config.${extension}`)));
+  return { ready: packageJsonPresent && playwrightInstalled && configPresent, packageJsonPresent, playwrightInstalled, configPresent };
+}
+
+function recordReadiness(staticResult) {
+  const node = staticResult.checks.find(item => item.id === 'node_runtime');
+  const browser = staticResult.checks.find(item => item.id === 'chromium_dependency');
+  report.managedExploratory = {
+    status: node?.status === 'passed' && browser?.status === 'passed' ? 'ready' : 'degraded',
+    owner: 'SPECTRE',
+    nodeRuntime: node?.status ?? 'unavailable',
+    chromium: browser?.status ?? 'unavailable',
+  };
+  report.projectNative = nativeProjectReadiness();
+}
+
 async function main() {
   const staticResult = await staticChecks();
   report.levels.S0 = level(staticResult.status, staticResult.status === 'passed' ? null : 'one_or_more_static_checks_failed', 'Local installed release manifest, runtime and dependency inspection', staticResult.checks);
+  recordReadiness(staticResult);
   report.levels.S2 = s2Status();
   report.levels.S3 = level('not_run', 'separate_model_authorization_required', 'Authorization boundary');
   if (operation === 'doctor') {

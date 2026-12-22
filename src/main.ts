@@ -11,7 +11,7 @@ import { dashboardConfigPath, promotionRuntimePaths, readDashboardConfig } from 
 const PLUGIN_VERSION = '3.0.0-rc.3';
 const QA_ENGINE_VERSION = '3.0.0-rc.3';
 const script = fileURLToPath(new URL('./spectre-qa.mjs', import.meta.url));
-const actions = ['version', 'doctor', 'setup', 'plan', 'test', 'debug'] as const;
+const actions = ['version', 'doctor', 'setup', 'plan', 'test', 'explore', 'debug'] as const;
 const profiles = ['quick', 'smoke', 'affected', 'failed', 'matrix', 'full'] as const;
 const browsers = ['chromium', 'firefox', 'webkit', 'all'] as const;
 
@@ -20,7 +20,7 @@ const browsers = ['chromium', 'firefox', 'webkit', 'all'] as const;
 // Playwright requires Node, so launch Node explicitly. A custom absolute path
 // can be supplied when OMP's PATH does not contain the desired Node runtime.
 const nodeRuntime = process.env.OMP_PLAYWRIGHT_NODE?.trim() || 'node';
-function runnerArgs(action: string, params: { profile?: string, browser?: string, workers?: number, base?: string, lines?: number, dryRun?: boolean, withDeps?: boolean }): string[] {
+function runnerArgs(action: string, params: { profile?: string, browser?: string, workers?: number, base?: string, lines?: number, dryRun?: boolean, withDeps?: boolean, url?: string, mode?: string, interactions?: Array<{ action: 'click', accessible_name: string }> }): string[] {
   const args = [action === 'test' ? 'run' : action];
   if (params.profile) args.push('--profile', params.profile);
   if (params.browser) args.push('--browser', params.browser);
@@ -29,6 +29,9 @@ function runnerArgs(action: string, params: { profile?: string, browser?: string
   if (params.lines) args.push('--lines', String(params.lines));
   if (params.dryRun) args.push('--dry-run');
   if (params.withDeps) args.push('--with-deps');
+  if (params.url) args.push('--url', params.url);
+  if (params.mode) args.push('--mode', params.mode);
+  for (const interaction of params.interactions ?? []) args.push('--click', interaction.accessible_name);
   return args;
 }
 
@@ -251,7 +254,15 @@ async function executeWorkflow(params: Record<string, unknown>, signal: AbortSig
       !agent.id.trim() || agent.id.length > 128 || /[\u0000-\u001f\u007f]/.test(agent.id)) {
     throw new Error('SPECTRE Lab requires verified OMP agent identity');
   }
-  const config = await readDashboardConfig(dashboardConfigPath());
+  let config;
+  try {
+    config = await readDashboardConfig(dashboardConfigPath());
+  } catch (error) {
+    if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') {
+      throw new Error('SPECTRE Lab dashboard auth is missing. Check `spectre status`; use `spectre dashboard` only when no existing or ambiguous SPECTRE service is present.');
+    }
+    throw error;
+  }
   if (!['127.0.0.1', '::1'].includes(config.bind.host) || !Number.isInteger(config.bind.port) || config.bind.port < 1) {
     throw new Error('SPECTRE Lab requires a configured loopback dashboard');
   }
@@ -353,7 +364,7 @@ export default function (pi: ExtensionAPI) {
   pi.registerTool({
     name: 'spectre_manage',
     label: 'SPECTRE management',
-    description: 'Run SPECTRE QA version, doctor, setup, plan, test, or debug operations with bounded options.',
+    description: 'Run SPECTRE-managed exploratory or automated browser QA, or optional project-native Playwright operations.',
     approval: 'exec',
     parameters: z.object({
       action: z.enum(actions),
@@ -364,6 +375,9 @@ export default function (pi: ExtensionAPI) {
       lines: z.number().int().min(1).max(10000).optional(),
       dryRun: z.boolean().optional(),
       withDeps: z.boolean().optional(),
+      mode: z.enum(['managed']).optional(),
+      url: z.string().optional(),
+      interactions: z.array(z.object({ action: z.enum(['click']), accessible_name: z.string().min(1).max(256) })).max(5).optional(),
     }),
     async execute(_id, params, signal, _onUpdate, ctx) {
       if (params.action === 'version') return { content: [{ type: 'text', text: `SPECTRE ${PLUGIN_VERSION}; QA engine v${QA_ENGINE_VERSION}; extension=${fileURLToPath(import.meta.url)}; runnerPath=${script}; node=${nodeRuntime}` }], details: { pluginVersion: PLUGIN_VERSION, qaEngineVersion: QA_ENGINE_VERSION } };
@@ -373,7 +387,7 @@ export default function (pi: ExtensionAPI) {
     }
   });
   pi.registerCommand('spectre', {
-    description: 'SPECTRE commands: /spectre [doctor|plan|setup|test|debug|lab] ...',
+    description: 'SPECTRE commands: /spectre [doctor|plan|setup|test|explore|debug|lab] ...',
     handler: async (input, ctx) => {
       const request = input.trim() || 'lab';
       const [action = 'lab', ...rest] = request.split(/\s+/);
@@ -389,7 +403,7 @@ export default function (pi: ExtensionAPI) {
       }
       const qaActions: readonly string[] = actions;
       if (!qaActions.includes(action)) {
-        ctx.ui.notify('Use /spectre doctor|plan|setup|test|debug or /spectre lab.', 'info');
+        ctx.ui.notify('Use /spectre doctor|plan|setup|test|explore|debug or /spectre lab.', 'info');
         return;
       }
       pi.sendMessage({
