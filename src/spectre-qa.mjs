@@ -1,15 +1,18 @@
 #!/usr/bin/env node
 import { closeSync, existsSync, fstatSync, fsyncSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { cpus, freemem } from 'node:os';
-import { resolve, relative } from 'node:path';
+import { dirname, join, resolve, relative } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { createCapabilityReport, createCommandResult } from './contracts.mjs';
 import { spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
+import { managedBrowserCachePath } from './browser-cache.mjs';
 const managedRequire = createRequire(import.meta.url);
 
 const QA_ENGINE_VERSION = '3.0.0-rc.4';
 const ROOT = process.cwd();
+const SPECTRE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const DIR = resolve(ROOT, '.playwright-fast');
 const args = process.argv.slice(2);
 const command = args.shift() || 'plan';
@@ -207,14 +210,26 @@ const pw = resolve(ROOT, 'node_modules/.bin/playwright');
 const hasPW = existsSync(pw);
 const hasConfig = ['ts','js','mts','mjs','cts','cjs'].some(s => existsSync(`playwright.config.${s}`));
 function managedBrowserStatus() {
+  let cachePath;
+  try { cachePath = managedBrowserCachePath(SPECTRE_ROOT); }
+  catch (error) { return { status: 'browser_cache_invalid', owner: 'SPECTRE', reason: String(error.message).slice(0, 256) }; }
+  if (!cachePath) return { status: 'browser_cache_missing', owner: 'SPECTRE', reason: 'SPECTRE-managed Chromium cache is not installed' };
+  const previous = process.env.PLAYWRIGHT_BROWSERS_PATH;
   try {
+    process.env.PLAYWRIGHT_BROWSERS_PATH = cachePath;
     const { chromium } = managedRequire('playwright');
     const executablePath = chromium.executablePath();
-    return { status: existsSync(executablePath) ? 'ready' : 'browser_missing', owner: 'SPECTRE', executablePath };
+    const cache = JSON.parse(readFileSync(join(cachePath, '.spectre-browser-cache.json'), 'utf8'));
+    const status = existsSync(executablePath) ? 'ready' : 'browser_missing';
+    return { status, owner: 'SPECTRE', executablePath, browserCachePath: cachePath, playwrightVersion: cache.playwrightVersion, chromiumRevision: cache.chromiumRevision, browserVersion: cache.browserVersion };
   } catch (error) {
     return { status: 'unavailable', owner: 'SPECTRE', reason: String(error.message).slice(0, 256) };
+  } finally {
+    if (previous === undefined) delete process.env.PLAYWRIGHT_BROWSERS_PATH;
+    else process.env.PLAYWRIGHT_BROWSERS_PATH = previous;
   }
 }
+
 const managedBrowser = managedBrowserStatus();
 async function executeManaged(mode, url, interactions = []) {
   const controller = new AbortController();
@@ -255,6 +270,7 @@ if (command==='doctor') {
 }
 if (command==='explore') {
   if (!opts.url) die('explore requires --url with an explicitly authorized HTTP(S) URL');
+  if (managedBrowser.status !== 'ready') die(`SPECTRE-managed Chromium cache is unavailable (${managedBrowser.status})`);
   const { report, receivedSignal } = await executeManaged('A', opts.url, opts.interactions);
   console.log(JSON.stringify(report, null, 2));
   process.exit(report.status === 'passed' ? 0 : report.status === 'cancelled' ? (receivedSignal === 'SIGINT' ? 130 : 143) : 1);
@@ -287,6 +303,7 @@ if (command==='plan' && (!hasPW || !hasConfig)) {
 }
 if (command === 'run' && opts.mode === 'managed') {
   if (!opts.url) die('test --mode managed requires --url with an explicitly authorized HTTP(S) URL');
+  if (managedBrowser.status !== 'ready') die(`SPECTRE-managed Chromium cache is unavailable (${managedBrowser.status})`);
   const { report, receivedSignal } = await executeManaged('B', opts.url, opts.interactions);
   console.log(JSON.stringify(report, null, 2));
   process.exit(report.status === 'passed' ? 0 : report.status === 'cancelled' ? (receivedSignal === 'SIGINT' ? 130 : 143) : 1);

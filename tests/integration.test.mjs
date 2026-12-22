@@ -256,9 +256,9 @@ test('doctor: returns structured status without invoking a model or LLM', () => 
     assert.equal(report.capabilities.schema_version, '1.0');
     assert.equal(report.capabilities.features.run.support, 'supported');
     assert.equal(report.projectNative.ready, true);
-    assert.equal(report.managedExploratory.status, 'ready');
-    assert.equal(report.capabilities.features.explore.support, 'supported');
-    assert.equal(report.capabilities.features.managed_test.support, 'supported');
+    assert.equal(report.managedExploratory.status, 'browser_cache_missing');
+    assert.equal(report.capabilities.features.explore.support, 'unsupported');
+    assert.equal(report.capabilities.features.managed_test.support, 'unsupported');
   } finally { rmSync(root, {recursive:true, force:true}); }
 });
 
@@ -420,6 +420,7 @@ test('extension: uses Node runner and surfaces failed subprocesses as tool error
     copyFileSync(runner, join(dynamicPlugin, 'src/spectre-qa.mjs'));
     copyFileSync(resolve(pluginRoot, 'src/contracts.mjs'), join(dynamicPlugin, 'src/contracts.mjs'));
     copyFileSync(resolve(pluginRoot, 'src/dashboard-auth.mjs'), join(dynamicPlugin, 'src/dashboard-auth.mjs'));
+    copyFileSync(resolve(pluginRoot, 'src/browser-cache.mjs'), join(dynamicPlugin, 'src/browser-cache.mjs'));
     const typescript = readFileSync(resolve(pluginRoot, 'src/main.ts'), 'utf8');
     assert.ok(!typescript.includes('spawn(process.execPath'));
     const transpiled = nodeModule.stripTypeScriptTypes(typescript, { mode: 'strip' });

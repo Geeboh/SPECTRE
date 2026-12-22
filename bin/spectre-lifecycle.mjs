@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 import { spawnSync } from 'node:child_process';
-import { closeSync, cpSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, chmodSync, cpSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { isAbsolute, join, dirname, resolve, basename } from 'node:path';
+import { isAbsolute, join, dirname, resolve, basename, relative } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { inspectServiceInstances, inspectServiceRegistryOwnership, serviceRegistryPath } from '../src/service-instance-registry.mjs';
@@ -10,6 +10,7 @@ import { dashboardConfigPath, promotionRuntimePaths } from '../src/dashboard-aut
 import { appendLifecycleDiagnostic, exportLifecycleDiagnostics } from '../src/lifecycle-diagnostics.mjs';
 import { withServiceUpdateGate } from '../src/service-update-gate.mjs';
 import { cleanupStateMigration, holdStateMigrationLock, prepareStateMigration, recoverStateMigration, swapStateMigration } from '../src/state-migrations.mjs';
+import { managedBrowserCachePath } from '../src/browser-cache.mjs';
 
 export const PURGE_CONFIRMATION = 'PURGE SPECTRE DATA';
 
@@ -683,6 +684,18 @@ function validateOwnedManifest(roots, manifest) {
   if (manifest.name !== PLUGIN_NAME || typeof manifest.generation !== 'string' || manifest.installRoot !== join(roots.generations, manifest.generation) ||
       (manifest.integrationMode !== undefined && !['standalone', 'registered'].includes(manifest.integrationMode))) fail('SPECTRE lifecycle manifest is invalid; refusing mutation');
   if (manifest.packageSha256 !== undefined && !/^[a-f0-9]{64}$/.test(manifest.packageSha256)) fail('SPECTRE package ownership record is invalid; refusing mutation');
+  if (manifest.browserCache !== undefined) {
+    const cache = manifest.browserCache;
+    if (!cache || cache.schemaVersion !== 1 || cache.name !== PLUGIN_NAME || cache.resource !== 'playwright-browser-cache' ||
+        cache.path !== join(manifest.installRoot, 'browser-cache') || cache.relativePath !== 'browser-cache' ||
+        cache.ownerGeneration !== manifest.generation || !/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(cache.playwrightVersion ?? '') ||
+        !/^\d+$/.test(cache.chromiumRevision ?? '') || !/^\d+\.\d+\.\d+\.\d+$/.test(cache.browserVersion ?? '')) {
+      fail('SPECTRE managed browser cache receipt is invalid; refusing mutation');
+    }
+    try {
+      if (managedBrowserCachePath(manifest.installRoot) !== cache.path) throw new Error();
+    } catch { fail('SPECTRE managed browser cache ownership is unverified; refusing mutation'); }
+  }
   if (manifest.browserSmoke !== undefined) {
     const smoke = manifest.browserSmoke;
     const validDate = smoke?.checkedAt === null || (typeof smoke?.checkedAt === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(smoke.checkedAt) && !Number.isNaN(Date.parse(smoke.checkedAt)) && new Date(smoke.checkedAt).toISOString() === smoke.checkedAt);
@@ -1039,7 +1052,7 @@ function packPackage(source, version, packDirectory) {
   return { archive, lock: readFileSync(sourceLock), sha256: createHash('sha256').update(readFileSync(archive)).digest('hex') };
 }
 
-function parseStagedSelfTest(stdout, status, expectedVersion) {
+function parseStagedSelfTest(stdout, status, expectedVersion, browserCachePath, browserCache) {
   let report;
   try { report = JSON.parse(stdout); } catch {}
   const statuses = new Set(['passed', 'failed', 'unsupported', 'not_run', 'blocked_by_host', 'inconclusive']);
@@ -1055,7 +1068,21 @@ function parseStagedSelfTest(stdout, status, expectedVersion) {
   const required = ['S0', 'S1'].map(key => report.levels[key]);
   if (status !== 0 || required.some(level => level.status !== 'passed' || level.reason !== null || level.checks.length === 0 ||
       level.checks.some(item => item?.status !== 'passed'))) {
-    throw new Error(`SPECTRE staged selftest did not pass required S0/S1 checks (run_id=${report.run_id})`);
+    const failures = [
+      ...required.map(level => level.reason).filter(reason => typeof reason === 'string'),
+      ...required.flatMap(level => level.checks).filter(item => item?.status !== 'passed')
+        .map(item => `${item.id}: ${String(item.summary ?? 'check failed').slice(0, 160)}`),
+    ].slice(0, 6).join('; ');
+    throw new Error(`SPECTRE staged selftest did not pass required S0/S1 checks (run_id=${report.run_id}${failures ? `; ${failures}` : ''})`);
+  }
+  const chromiumCheck = report.levels.S0.checks.find(item => item?.id === 'chromium_dependency');
+  const browserCheck = report.levels.S1.checks.find(item => item?.id === 'browser_dom');
+  const executablePath = typeof chromiumCheck?.path === 'string' ? resolve(chromiumCheck.path) : '';
+  const relativeExecutable = executablePath ? relative(browserCachePath, executablePath) : '..';
+  if (chromiumCheck?.status !== 'passed' || relativeExecutable === '' || relativeExecutable.startsWith('..') ||
+      isAbsolute(relativeExecutable) || browserCheck?.status !== 'passed' ||
+      browserCheck.browser_version !== browserCache.browserVersion) {
+    throw new Error('SPECTRE staged selftest did not verify the pinned Chromium binary inside the managed browser cache');
   }
   return {
     schemaVersion: 1,
@@ -1069,7 +1096,7 @@ function parseStagedSelfTest(stdout, status, expectedVersion) {
   };
 }
 
-function stagePackage(artifact, destination, expectedVersion) {
+function stagePackage(artifact, destination, expectedVersion, generation) {
   mkdirSync(destination);
   const extracted = spawnSync('tar', ['-xzf', artifact.archive, '-C', destination, '--strip-components=1', '--no-same-owner', '--no-same-permissions'], {
     encoding: 'utf8', timeout: 60_000, maxBuffer: 1024 * 1024
@@ -1082,18 +1109,40 @@ function stagePackage(artifact, destination, expectedVersion) {
     cwd: destination, encoding: 'utf8', timeout: 300_000, maxBuffer: 4 * 1024 * 1024
   });
   if (installed.error || installed.status !== 0) throw new Error(`SPECTRE browser dependency installation failed${installed.stderr ? `: ${installed.stderr.trim()}` : ''}`, { cause: installed.error });
+  const playwrightManifest = JSON.parse(readFileSync(join(destination, 'node_modules', 'playwright', 'package.json'), 'utf8'));
+  const chromium = JSON.parse(readFileSync(join(destination, 'node_modules', 'playwright-core', 'browsers.json'), 'utf8')).browsers.find(browser => browser.name === 'chromium');
+  if (playwrightManifest.version !== manifest.dependencies.playwright || !chromium ||
+      typeof chromium.revision !== 'string' || typeof chromium.browserVersion !== 'string') {
+    throw new Error('SPECTRE pinned Playwright Chromium metadata is invalid');
+  }
+  const browserCachePath = join(destination, 'browser-cache');
+  mkdirSync(browserCachePath, { mode: 0o700 });
+  chmodSync(browserCachePath, 0o700);
+  const browserCache = {
+    schemaVersion: 1,
+    name: PLUGIN_NAME,
+    resource: 'playwright-browser-cache',
+    relativePath: 'browser-cache',
+    ownerGeneration: generation,
+    playwrightVersion: playwrightManifest.version,
+    chromiumRevision: chromium.revision,
+    browserVersion: chromium.browserVersion,
+  };
+  const browserEnv = { ...process.env, PLAYWRIGHT_BROWSERS_PATH: browserCachePath };
   const browser = spawnSync(process.execPath, [join(destination, 'node_modules', 'playwright', 'cli.js'), 'install', 'chromium'], {
-    cwd: destination, encoding: 'utf8', timeout: 300_000, maxBuffer: 4 * 1024 * 1024
+    cwd: destination, env: browserEnv, encoding: 'utf8', timeout: 300_000, maxBuffer: 4 * 1024 * 1024
   });
   if (browser.error || browser.status !== 0) throw new Error(`SPECTRE Chromium installation failed${browser.stderr ? `: ${browser.stderr.trim()}` : ''}`, { cause: browser.error });
+  writeFileSync(join(browserCachePath, '.spectre-browser-cache.json'), `${JSON.stringify(browserCache)}\n`, { flag: 'wx', mode: 0o600 });
   const selftest = spawnSync(process.execPath, [join(destination, 'bin', 'spectre.mjs'), 'selftest', '--json'], {
-    cwd: destination, encoding: 'utf8', timeout: 300_000, maxBuffer: 4 * 1024 * 1024
+    cwd: destination, env: browserEnv, encoding: 'utf8', timeout: 300_000, maxBuffer: 4 * 1024 * 1024
   });
   if (selftest.error) throw new Error(`SPECTRE staged selftest could not start (${selftest.error.code ?? 'spawn_failed'})`, { cause: selftest.error });
-  const selfTest = parseStagedSelfTest(selftest.stdout, selftest.status, expectedVersion);
+  const selfTest = parseStagedSelfTest(selftest.stdout, selftest.status, expectedVersion, browserCachePath, browserCache);
   return {
     browserSmoke: { schemaVersion: 1, status: 'verified', source: 'install_smoke', checkedAt: selfTest.checkedAt, browser: 'chromium', reason: null },
     selfTest,
+    browserCache,
   };
 }
 
@@ -1110,7 +1159,7 @@ function hasActiveLabWorkflow(dataPath) {
   }
 }
 
-function activateLegacyMigration(roots, legacy, installRoot, generation, packageInfo, packageSha256, launcher, authorizeLegacyPath, browserSmoke, selfTest) {
+function activateLegacyMigration(roots, legacy, installRoot, generation, packageInfo, packageSha256, launcher, authorizeLegacyPath, browserSmoke, selfTest, browserCache) {
   if (!authorizeLegacyPath) fail(`legacy install found at ${legacy.path}; preserve it or pass --authorize-legacy-path ${legacy.path} to migrate this exact registration`);
   let authorized;
   try { authorized = realpathSync(absolutePath(authorizeLegacyPath, '--authorize-legacy-path')); } catch { fail('--authorize-legacy-path must identify an existing directory'); }
@@ -1139,7 +1188,7 @@ function activateLegacyMigration(roots, legacy, installRoot, generation, package
     verifyLauncher(launcher.record);
     if (process.env.SPECTRE_TEST_FAIL_BEFORE_MANIFEST_COMMIT === '1') throw new Error('activation failed before lifecycle manifest commit by test request');
     const generations = [installRoot];
-    atomicJson(roots.manifest, { name: PLUGIN_NAME, integrationMode: 'registered', generation, installRoot, generations, version: packageInfo.version, packageSha256, cli: launcher.record, browserSmoke, selfTest });
+    atomicJson(roots.manifest, { name: PLUGIN_NAME, integrationMode: 'registered', generation, installRoot, generations, version: packageInfo.version, packageSha256, cli: launcher.record, browserSmoke, selfTest, browserCache: { ...browserCache, path: join(installRoot, browserCache.relativePath) } });
     rmSync(roots.journal, { force: true });
     return { installed: true, updated: false, migrated: true, backup, generation, installRoot, version: packageInfo.version };
   } catch (error) {
@@ -1186,6 +1235,7 @@ async function lifecycleInstall(sourceValue, updating, authorizeLegacyPath = nul
   let artifact;
   let browserSmoke;
   let selfTest;
+  let browserCache;
   try {
     artifact = packPackage(source, packageInfo.version, packDirectory);
     if (previous?.integrationMode === targetIntegrationMode && previous?.version === packageInfo.version && previous.packageSha256 === artifact.sha256) {
@@ -1195,8 +1245,8 @@ async function lifecycleInstall(sourceValue, updating, authorizeLegacyPath = nul
       return { installed: true, updated: false, generation: previous.generation, installRoot: previous.installRoot, version: previous.version };
     }
     if (!updating && previous && !(integrationMode(previous) === 'standalone' && targetIntegrationMode === 'registered' && previous.version === packageInfo.version && previous.packageSha256 === artifact.sha256)) fail('SPECTRE is already installed; use update --source');
-    ({ browserSmoke, selfTest } = stagePackage(artifact, temporary, packageInfo.version));
-    writeFileSync(join(temporary, '.spectre-generation.json'), `${JSON.stringify({ name: PLUGIN_NAME, generation, version: packageInfo.version })}\n`, { flag: 'wx', mode: 0o444 });
+    ({ browserSmoke, selfTest, browserCache } = stagePackage(artifact, temporary, packageInfo.version, generation));
+    writeFileSync(join(temporary, '.spectre-generation.json'), `${JSON.stringify({ name: PLUGIN_NAME, generation, version: packageInfo.version, browserCache })}\n`, { flag: 'wx', mode: 0o444 });
     renameSync(temporary, installRoot);
   } catch (error) {
     rmSync(temporary, { recursive: true, force: true });
@@ -1211,7 +1261,7 @@ async function lifecycleInstall(sourceValue, updating, authorizeLegacyPath = nul
   }
   if (!updating) {
     const legacy = inventory && legacyRegistration(inventory);
-    if (legacy) return activateLegacyMigration(roots, legacy, installRoot, generation, packageInfo, artifact.sha256, launcher, authorizeLegacyPath, browserSmoke, selfTest);
+    if (legacy) return activateLegacyMigration(roots, legacy, installRoot, generation, packageInfo, artifact.sha256, launcher, authorizeLegacyPath, browserSmoke, selfTest, browserCache);
   }
   try {
     const activate = async () => {
@@ -1248,7 +1298,7 @@ async function lifecycleInstall(sourceValue, updating, authorizeLegacyPath = nul
         verifyLauncher(launcher.record);
         if (targetIntegrationMode === 'standalone' && ompInventory({ allowMissing: true }) !== null) fail('OMP became available during standalone activation; refusing to commit an unregistered installation');
         const generations = [...new Set([...(previous?.generations ?? (previous ? [previous.installRoot] : [])), installRoot])];
-        atomicJson(roots.manifest, { name: PLUGIN_NAME, integrationMode: targetIntegrationMode, generation, installRoot, generations, version: packageInfo.version, packageSha256: artifact.sha256, cli: launcher.record, browserSmoke, selfTest, ...(stateMigration ? { stateMigration: { transactionId: stateMigration.transactionId, schemaVersion: stateMigration.targetVersion, digest: stateMigration.stagedIdentity.sha256 } } : {}) });
+        atomicJson(roots.manifest, { name: PLUGIN_NAME, integrationMode: targetIntegrationMode, generation, installRoot, generations, version: packageInfo.version, packageSha256: artifact.sha256, cli: launcher.record, browserSmoke, selfTest, browserCache: { ...browserCache, path: join(installRoot, browserCache.relativePath) }, ...(stateMigration ? { stateMigration: { transactionId: stateMigration.transactionId, schemaVersion: stateMigration.targetVersion, digest: stateMigration.stagedIdentity.sha256 } } : {}) });
         if (stateMigration) {
           recoverStateMigration(stateMigration, true);
           cleanupStateMigration(stateMigration);

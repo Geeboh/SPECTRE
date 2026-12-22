@@ -5,12 +5,22 @@ import { accessSync, constants, existsSync, mkdirSync, readFileSync, writeFileSy
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { homedir } from 'node:os';
-import { BrowserSessionManager } from './browser-session.mjs';
+import { managedBrowserCachePath } from './browser-cache.mjs';
 import { createDashboardCredential } from './dashboard-auth.mjs';
 import { startDashboard } from './dashboard.mjs';
 import { startSelfTestFixture } from './selftest/fixture-server.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+let managedBrowserCacheError = null;
+let managedCachePath = null;
+try { managedCachePath = managedBrowserCachePath(root); }
+catch (error) { managedBrowserCacheError = String(error.message).slice(0, 256); }
+if (managedCachePath) process.env.PLAYWRIGHT_BROWSERS_PATH = managedCachePath;
+else {
+  managedBrowserCacheError ??= 'SPECTRE-managed Chromium cache is not installed';
+  process.env.PLAYWRIGHT_BROWSERS_PATH = join(root, 'browser-cache');
+}
+const { BrowserSessionManager } = await import('./browser-session.mjs');
 const packagePath = join(root, 'package.json');
 let packageManifest = { name: 'omp-spectre', version: 'unknown' };
 try { packageManifest = JSON.parse(readFileSync(packagePath, 'utf8')); } catch {}
@@ -128,8 +138,9 @@ async function staticChecks() {
     const { chromium } = await import('playwright');
     browserPath = chromium.executablePath();
   } catch (error) { browserError = error.message; }
-  const browserExists = browserPath !== null && existsSync(browserPath);
-  checks.push(check('chromium_dependency', browserExists ? 'passed' : 'failed', browserExists ? 'Playwright Chromium executable is installed.' : `Playwright Chromium is unavailable${browserError ? `: ${browserError}` : browserPath ? ` at ${browserPath}` : '.'}`, browserPath ? { path: browserPath } : {}));
+  const browserExists = managedBrowserCacheError === null && browserPath !== null && existsSync(browserPath);
+  const browserUnavailable = managedBrowserCacheError ?? (browserError ? `Playwright Chromium is unavailable: ${browserError}` : browserPath ? `Playwright Chromium is missing at ${browserPath}` : 'SPECTRE-managed Chromium cache is unavailable.');
+  checks.push(check('chromium_dependency', browserExists ? 'passed' : 'failed', browserExists ? 'Playwright Chromium executable is installed in the SPECTRE-managed cache.' : browserUnavailable, browserPath ? { path: browserPath } : {}));
   const failed = checks.some(item => item.status === 'failed');
   return { checks, status: failed ? 'failed' : 'passed' };
 }
