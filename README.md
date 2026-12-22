@@ -1,6 +1,6 @@
   # SPECTRE 3.0.0-rc.3 — OMP browser QA and Live Lab
 
-> Published RC2 archive remains unchanged. This source targets the local RC3 candidate; its test results apply only where recorded in the RC3 checklist.
+> RC3 is published as a Linux x86-64 GitHub prerelease, not a stable 3.0.0 release. Release-artifact qualification and scope: `docs/release-3.0.0-rc.3.md`.
 
 SPECTRE is an OMP plugin, local browser QA engine and Live Lab. It requires Node.js 24 or later. The current user CLI is `bin/spectre.mjs`; the QA engine is `src/spectre-qa.mjs`.
 
@@ -16,22 +16,30 @@ If the tools are missing, verify the active OMP profile and `omp plugin list --s
 
 From the project root, run `npm test` for unit, service, lifecycle, real-Chromium and integration checks. Run `npm run live-lab:test` for the recovered local Live Lab suite. These source-checkout results are not release-artifact qualification. Model-backed inference is not part of either command.
 
-## Install status
+## Install
 
-The published RC2 archive remains unchanged. This checkout targets the local RC3 candidate; see `docs/release-3.0.0-rc.3.md` for qualification status and artifacts.
+Download and verify the published Linux x86-64 RC3 archive before extraction:
+There is no public one-command bootstrap. Initial install requires downloading the archive, verifying its checksum, extracting it, then running `./install.sh --plugin`.
 
-The installer provisions the pinned Node runtime when needed, installs browser dependencies, registers the OMP extension, and verifies staged first use.
+
 
 ```bash
+curl -fLO https://github.com/Geeboh/SPECTRE/releases/download/v3.0.0-rc.3/spectre-3.0.0-rc.3-linux-x64.tar.gz
+curl -fLO https://github.com/Geeboh/SPECTRE/releases/download/v3.0.0-rc.3/spectre-3.0.0-rc.3-linux-x64.tar.gz.sha256
+sha256sum -c spectre-3.0.0-rc.3-linux-x64.tar.gz.sha256
+tar -xzf spectre-3.0.0-rc.3-linux-x64.tar.gz
+cd spectre-3.0.0-rc.3
 ./install.sh --plugin
 ```
 
+The published archive SHA-256 is `cb8848827949817f331643af105b915c0dee7a0ec5553c236f8b9770a9637ad2`. Do not install if checksum verification fails.
+
 Upgrade an installed SPECTRE with `spectre update --source /absolute/path/to/spectre-3.0.0-rc.3`.
 For v2.0.3 migration, run `./install.sh --authorize-legacy-path /absolute/path/to/omp-playwright-fast-v2.0.3` from the extracted RC3 directory.
+## Automatic adoption
+
 
 Run `spectre uninstall` to remove owned installation components and preserve user data. Purge requires the separate confirmation shown by `spectre uninstall --help`.
-
-## Automatic adoption
 
 `AGENTS.snippet.md` contains project workspace, release-scope, diagnostic, data-preservation and browser-QA guidance. OMP integration exposes `spectre_manage` for QA and `spectre_lab` for typed Live Lab workflows; these tools do not run on every file write.
 

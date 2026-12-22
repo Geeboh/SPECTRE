@@ -67,7 +67,7 @@ test('doctor reports static checks without starting browser services', () => {
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test('doctor verifies model-free OMP registration and SPECTRE tool discovery', () => {
+test('doctor reports plugin registration but not unsupported tool introspection', () => {
   const root = cleanRoot();
   try {
     const tools = join(root, 'bin');
@@ -79,7 +79,7 @@ printf '%s\\n' "$*" >> ${JSON.stringify(invoked)}
 case "$1" in
   --version) printf 'omp v19.8.6\\n';;
   plugin) printf '[{"name":"plugin:omp-spectre","status":"ok","message":"v${version} - SPECTRE"}]\\n';;
-  render-system) printf '%s\\n' 'spectre_manage' 'spectre_lab';;
+  render-system) printf '%s\\n' 'not a structured registry' 'spectre_manage spectre_lab';;
   *) exit 2;;
 esac
 `);
@@ -88,12 +88,40 @@ esac
     assert.equal(result.status, 0, result.stderr || result.stdout);
     const report = JSON.parse(result.stdout);
     assert.equal(report.levels.S2.status, 'passed');
-    assert.deepEqual(report.levels.S2.checks.map(item => item.id), ['omp_cli', 'omp_version', 'omp_registration', 'omp_tools']);
+    assert.equal(report.levels.S2.checks.find(item => item.id === 'omp_registration').status, 'passed');
+    assert.equal(report.levels.S2.checks.find(item => item.id === 'omp_tools').status, 'unsupported');
+    assert.match(report.levels.S2.checks.find(item => item.id === 'omp_tools').summary, /structured tool-registry introspection/);
     assert.equal(report.levels.S3.status, 'not_run');
     assert.equal(report.inference_requests, 0);
-    assert.equal(readFileSync(invoked, 'utf8'), '--version\nplugin doctor --json\nrender-system\n');
+    assert.equal(readFileSync(invoked, 'utf8'), '--version\nplugin doctor --json\n');
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
+test('doctor does not infer tools from prose naming only spectre_manage', () => {
+  const root = cleanRoot();
+  try {
+    const tools = join(root, 'bin');
+    const invoked = join(root, 'omp-invoked');
+    const version = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
+    mkdirSync(tools, { recursive: true });
+    writeFileSync(join(tools, 'omp'), `#!/bin/sh
+printf '%s\\n' "$*" >> ${JSON.stringify(invoked)}
+case "$1" in
+  --version) printf 'omp v19.8.6\\n';;
+  plugin) printf '[{"name":"plugin:omp-spectre","status":"ok","message":"v${version} - SPECTRE"}]\\n';;
+  render-system) printf '%s\\n' 'the spectre_manage tool is available';;
+  *) exit 2;;
+esac
+`);
+    chmodSync(join(tools, 'omp'), 0o700);
+    const result = run(['doctor', '--json'], root, { ...cleanEnv(root), PATH: tools });
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+    const report = JSON.parse(result.stdout);
+    assert.equal(report.levels.S2.checks.find(item => item.id === 'omp_registration').status, 'passed');
+    assert.equal(report.levels.S2.checks.find(item => item.id === 'omp_tools').status, 'unsupported');
+    assert.equal(readFileSync(invoked, 'utf8'), '--version\nplugin doctor --json\n');
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 
 test('doctor blocks model-free OMP checks when SPECTRE is not registered', () => {
   const root = cleanRoot();

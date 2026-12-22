@@ -79,13 +79,8 @@ function s2Status() {
     return level('failed', 'omp_spectre_registration_invalid', 'OMP model-independent integration', [...checks, check('omp_registration', 'failed', 'The registered SPECTRE plugin is unhealthy or has a different version.', { installed_version: installedVersion })]);
   }
   checks.push(check('omp_registration', 'passed', 'The active OMP profile loaded the expected SPECTRE version.', { version: installedVersion }));
-
-  const rendered = inspect(['render-system']);
-  if (rendered.error || rendered.status !== 0) return level('blocked_by_host', 'omp_tool_discovery_unavailable', 'OMP model-independent integration', [...checks, check('omp_tools', 'blocked_by_host', 'OMP could not render the active tool registry.')]);
-  const tools = ['spectre_manage', 'spectre_lab'].filter(name => rendered.stdout?.includes(name));
-  if (tools.length !== 2) return level('failed', 'omp_spectre_tools_missing', 'OMP model-independent integration', [...checks, check('omp_tools', 'failed', 'OMP did not discover both SPECTRE tools.', { discovered_tools: tools })]);
-  checks.push(check('omp_tools', 'passed', 'OMP discovered both SPECTRE tools without model inference.', { tools }));
-  return level('passed', null, 'OMP model-independent registration and tool discovery', checks);
+  checks.push(check('omp_tools', 'unsupported', 'OMP does not expose structured tool-registry introspection.'));
+  return level('passed', null, 'OMP model-independent plugin registration', checks);
 }
 
 async function staticChecks() {
