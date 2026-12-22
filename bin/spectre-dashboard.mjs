@@ -3,7 +3,7 @@ import { homedir } from 'node:os';
 import { constants } from 'node:fs';
 import { lstat, open } from 'node:fs/promises';
 import { isAbsolute, join, resolve } from 'node:path';
-import { startDashboard, discoverLanHost } from '../src/dashboard.mjs';
+import { startDashboard, discoverLanHost, quarantineStalePromotionSocket } from '../src/dashboard.mjs';
 import { DEFAULT_DASHBOARD_PORT, addDashboardOperatorCredential, createDashboardConfig, dashboardConfigPath, isAllowedDashboardHost, promotionRuntimePaths, readDashboardConfig, rotateDashboardConfig, writeDashboardConfig } from '../src/dashboard-auth.mjs';
 import { startService } from '../src/service.mjs';
 import { PersistentStore } from '../src/storage.mjs';
@@ -13,7 +13,7 @@ import { closeLifecycleDiagnosticDescriptor, openLifecycleDiagnosticDescriptor }
 
 const stateHome = process.env.XDG_STATE_HOME;
 const DEFAULT_DATA_PATH = join(stateHome && isAbsolute(stateHome) ? stateHome : join(homedir(), '.local', 'state'), 'spectre', 'state.db');
-const HELP = `Usage: spectre-dashboard.mjs [--lan] [--tls-cert PATH] [--tls-key PATH] [--rotate-token] [--provision-operator] [--host IPv4] [--port PORT] [--config PATH] [--data PATH]
+const HELP = `Usage: spectre-dashboard.mjs [--lan] [--tls-cert PATH] [--tls-key PATH] [--rotate-token] [--provision-operator] [--recover-stale-promotion-socket] [--host IPv4] [--port PORT] [--config PATH] [--data PATH]
 
 Binds to 127.0.0.1 by default. Use --lan to bind a configured or detected private IPv4 address.
 Every non-loopback bind requires --tls-cert and --tls-key; plaintext LAN access is not supported.
@@ -21,10 +21,11 @@ Readiness output reports whether HTTPS is active.
 The dashboard and loopback service share persistent state. --data overrides the default XDG state path.
 The first start generates an administrator token and prints it once after the server listens.
 Use --rotate-token to replace the administrator token in an existing config; the new token prints after the server listens.
-Use --provision-operator to atomically add an operator credential to an existing config without printing a token; it refuses to replace an existing operator.`;
+Use --provision-operator to atomically add an operator credential to an existing config without printing a token; it refuses to replace an existing operator.
+Use --recover-stale-promotion-socket to quarantine an owner-only socket only when no listener is present; active or ambiguous sockets are refused.`;
 
 function parseArgs(args) {
-  const options = { lan: false, rotateToken: false, provisionOperator: false, host: null, port: null, config: dashboardConfigPath(), data: DEFAULT_DATA_PATH, tlsCert: null, tlsKey: null };
+  const options = { lan: false, rotateToken: false, provisionOperator: false, recoverStalePromotionSocket: false, host: null, port: null, config: dashboardConfigPath(), data: DEFAULT_DATA_PATH, tlsCert: null, tlsKey: null };
   for (let index = 0; index < args.length; index++) {
     const arg = args[index];
     if (arg === '--lan') {
@@ -37,6 +38,10 @@ function parseArgs(args) {
     }
     if (arg === '--provision-operator') {
       options.provisionOperator = true;
+      continue;
+    }
+    if (arg === '--recover-stale-promotion-socket') {
+      options.recoverStalePromotionSocket = true;
       continue;
     }
     if (arg === '--token' || arg.startsWith('--token=')) throw new Error('--token is forbidden; the token is generated on first start');
@@ -102,6 +107,15 @@ async function main() {
   }
 
   const options = parseArgs(args);
+  if (options.recoverStalePromotionSocket) {
+    if (options.provisionOperator || options.rotateToken || options.lan || options.host !== null || options.port !== null ||
+        options.data !== DEFAULT_DATA_PATH || options.tlsCert !== null || options.tlsKey !== null) {
+      throw new Error('--recover-stale-promotion-socket cannot be combined with dashboard start or credential options');
+    }
+    const result = await quarantineStalePromotionSocket(promotionRuntimePaths(options.config));
+    console.log(JSON.stringify({ schema_version: '1.0', ...result }));
+    return;
+  }
   if (options.provisionOperator) {
     if (options.rotateToken || options.lan || options.host !== null || options.port !== null ||
         options.data !== DEFAULT_DATA_PATH || options.tlsCert !== null || options.tlsKey !== null) {

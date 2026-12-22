@@ -1,7 +1,9 @@
 import http from 'node:http';
 import https from 'node:https';
-import { chmod, lstat, mkdir, unlink } from 'node:fs/promises';
+import { createConnection } from 'node:net';
+import { chmod, link, lstat, mkdir, realpath, unlink } from 'node:fs/promises';
 import { randomBytes } from 'node:crypto';
+import { dirname, isAbsolute } from 'node:path';
 import { networkInterfaces } from 'node:os';
 import { DEFAULT_DASHBOARD_PORT, credentialForDashboardHash, credentialForDashboardToken, isAllowedDashboardHost, isPrivateIpv4, validateDashboardCredentials } from './dashboard-auth.mjs';
 import { DASHBOARD_HTML } from './dashboard-ui.mjs';
@@ -91,6 +93,65 @@ function closeServer(server) {
   if (!server.listening) return Promise.resolve();
   return new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
 }
+export async function quarantineStalePromotionSocket({ directory, socketPath }) {
+  if (typeof process.getuid !== 'function' || typeof directory !== 'string' || typeof socketPath !== 'string' ||
+      !isAbsolute(directory) || !isAbsolute(socketPath) || dirname(socketPath) !== directory) {
+    throw new Error('promotion socket path cannot be verified; refusing cleanup');
+  }
+  const directoryInfo = await lstat(directory);
+  if (!directoryInfo.isDirectory() || directoryInfo.isSymbolicLink() || await realpath(directory) !== directory || directoryInfo.uid !== process.getuid() || (directoryInfo.mode & 0o077)) throw new Error('promotion runtime directory must be an owner-only directory owned by this user');
+  let socketInfo;
+  try { socketInfo = await lstat(socketPath); } catch (error) {
+    if (error.code === 'ENOENT') return { status: 'not_present' };
+    throw error;
+  }
+  if (!socketInfo.isSocket() || socketInfo.uid !== process.getuid() || (socketInfo.mode & 0o077)) {
+    throw new Error('promotion socket path is occupied by an unsafe resource');
+  }
+  const active = await new Promise((resolve, reject) => {
+    const client = createConnection(socketPath);
+    let settled = false;
+    const finish = (error, connected) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      client.destroy();
+      if (error) reject(error);
+      else resolve(connected);
+    };
+    const timer = setTimeout(() => finish(new Error('promotion socket liveness could not be verified; refusing cleanup')), 1000);
+    client.once('connect', () => finish(null, true));
+    client.once('error', error => {
+      if (error.code === 'ECONNREFUSED' || error.code === 'ENOENT') finish(null, false);
+      else finish(error);
+    });
+  });
+  if (active) throw new Error('promotion socket path is already active');
+  const quarantinePath = `${socketPath}.stale-${randomBytes(8).toString('hex')}`;
+  await link(socketPath, quarantinePath);
+  const quarantineInfo = await lstat(quarantinePath);
+  if (!quarantineInfo.isSocket() || quarantineInfo.uid !== process.getuid() ||
+      quarantineInfo.dev !== socketInfo.dev || quarantineInfo.ino !== socketInfo.ino) {
+    throw new Error('promotion socket quarantine could not be verified; refusing removal');
+  }
+  let current;
+  try { current = await lstat(socketPath); } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
+  if (current && (!current.isSocket() || current.uid !== process.getuid() ||
+      current.dev !== socketInfo.dev || current.ino !== socketInfo.ino)) {
+    throw new Error('promotion socket changed during quarantine; refusing removal');
+  }
+  if (current) await unlink(socketPath);
+  return {
+    status: 'quarantined',
+    quarantine_path: quarantinePath,
+    device: String(quarantineInfo.dev),
+    inode: String(quarantineInfo.ino),
+    uid: quarantineInfo.uid,
+    mode: (quarantineInfo.mode & 0o777).toString(8),
+  };
+}
 
 async function startPromotionIpc({ directory, socketPath, credentials, liveLab }) {
   if (!directory || !socketPath || !liveLab?.promotion || typeof liveLab.promotion.manifest !== 'function' ||
@@ -110,12 +171,7 @@ async function startPromotionIpc({ directory, socketPath, credentials, liveLab }
   if (!directoryInfo.isDirectory() || directoryInfo.isSymbolicLink() || directoryInfo.uid !== process.getuid() || (directoryInfo.mode & 0o077)) {
     throw new Error('promotion runtime directory must be an owner-only directory owned by this user');
   }
-  try {
-    await lstat(socketPath);
-    throw new Error('promotion socket path is already occupied');
-  } catch (error) {
-    if (error.code !== 'ENOENT') throw error;
-  }
+  await quarantineStalePromotionSocket({ directory, socketPath });
   const server = http.createServer((req, res) => {
     const reply = (status, payload) => {
       const body = JSON.stringify(payload);

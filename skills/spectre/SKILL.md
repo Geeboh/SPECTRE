@@ -40,6 +40,7 @@ SPECTRE provides browser QA and Live Lab through one OMP plugin.
 - If Live Lab reports missing dashboard auth, check `spectre status`. Use `spectre dashboard` only when no service is active or ambiguous; use registry recovery only when its strict receipt-only checks pass. Preserve unclear config and data. Treat any first-start operator token as a secret.
 - If native Lab reports no operator credential, use `spectre dashboard --provision-operator` only with an existing valid config. It preserves administrator and other credentials, prints no token, refuses an existing operator, and requires dashboard restart to load the role.
 
+- If dashboard startup finds an existing promotion socket, use `spectre dashboard --recover-stale-promotion-socket`. It quarantines only a private socket with no listener and refuses active or ambiguous paths.
 ## Verification
 
 - Test the actual application in a real browser, not only mocked services.
