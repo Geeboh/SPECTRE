@@ -5,7 +5,7 @@ import { homedir, tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 
 const ROLES = new Set(['viewer', 'operator', 'administrator']);
-const DEFAULT_PORT = 4173;
+export const DEFAULT_DASHBOARD_PORT = 4173;
 
 export function isPrivateIpv4(address) {
   if (typeof address !== 'string') return false;
@@ -70,7 +70,7 @@ export function validateDashboardConfig(config) {
   return config;
 }
 
-export function createDashboardConfig({ host = '127.0.0.1', port = DEFAULT_PORT } = {}) {
+export function createDashboardConfig({ host = '127.0.0.1', port = DEFAULT_DASHBOARD_PORT } = {}) {
   const token = randomBytes(32).toString('hex');
   const config = validateDashboardConfig({
     schema_version: 1,

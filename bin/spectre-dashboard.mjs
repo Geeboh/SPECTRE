@@ -4,7 +4,7 @@ import { constants } from 'node:fs';
 import { lstat, open } from 'node:fs/promises';
 import { isAbsolute, join, resolve } from 'node:path';
 import { startDashboard, discoverLanHost } from '../src/dashboard.mjs';
-import { createDashboardConfig, dashboardConfigPath, isAllowedDashboardHost, promotionRuntimePaths, readDashboardConfig, rotateDashboardConfig, writeDashboardConfig } from '../src/dashboard-auth.mjs';
+import { DEFAULT_DASHBOARD_PORT, createDashboardConfig, dashboardConfigPath, isAllowedDashboardHost, promotionRuntimePaths, readDashboardConfig, rotateDashboardConfig, writeDashboardConfig } from '../src/dashboard-auth.mjs';
 import { startService } from '../src/service.mjs';
 import { PersistentStore } from '../src/storage.mjs';
 import { registerServiceInstance } from '../src/service-instance-registry.mjs';
@@ -107,7 +107,7 @@ async function main() {
   } catch (error) {
     if (error.code !== 'ENOENT') throw error;
     const initialHost = options.host ?? (options.lan ? discoverLanHost() : '127.0.0.1');
-    ({ config, token } = createDashboardConfig({ host: initialHost, port: options.port ?? 4173 }));
+  ({ config, token } = createDashboardConfig({ host: initialHost, port: options.port ?? DEFAULT_DASHBOARD_PORT }));
     bootstrapped = true;
     if (options.rotateToken) throw new Error('--rotate-token requires an existing dashboard auth config');
   }

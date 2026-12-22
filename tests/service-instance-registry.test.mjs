@@ -74,8 +74,10 @@ test('pre-existing service registry without a receipt stays unverified', async t
   const previous = process.env.XDG_STATE_HOME;
   process.env.XDG_STATE_HOME = f.env.XDG_STATE_HOME;
   try {
-    const unregister = await registry.registerServiceInstance({ dataPath: join(f.directory, 'state.db'), serviceName: 'spectre-service.mjs' });
-    await unregister();
+    await assert.rejects(
+      registry.registerServiceInstance({ dataPath: join(f.directory, 'state.db'), serviceName: 'spectre-service.mjs' }),
+      /ownership receipt is invalid/,
+    );
     assert.equal(registry.inspectServiceRegistryOwnership().status, 'unverified');
   } finally {
     if (previous === undefined) delete process.env.XDG_STATE_HOME;
@@ -107,6 +109,7 @@ test('uses installed generation identity and removes crashed or PID-reused recor
   const copiedModule = join(copiedRoot, 'src', 'service-instance-registry.mjs');
   await writeFile(copiedModule, await readFile(sourceModule));
   await writeFile(join(copiedRoot, 'src', 'service-update-gate.mjs'), await readFile(join(root, 'src', 'service-update-gate.mjs')));
+  await writeFile(join(copiedRoot, 'src', 'dashboard-auth.mjs'), await readFile(join(root, 'src', 'dashboard-auth.mjs')));
   const crashScript = `import { registerServiceInstance } from ${JSON.stringify(copiedModule)}; await registerServiceInstance({ dataPath: process.argv[1], serviceName: 'spectre-service.mjs' }); console.log('ready'); setInterval(() => {}, 1000);`;
   const crashed = child(crashScript, { env: f.env, args: [join(f.directory, 'crash.db')] });
   await waitFor(() => crashed.output().includes('ready'));

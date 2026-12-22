@@ -1,10 +1,12 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { createServer } from 'node:net';
 import { constants, lstatSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
-import { mkdir, open, readFile, readdir, rename, rm, lstat } from 'node:fs/promises';
+import { link, mkdir, open, readFile, readdir, rename, rm, lstat, unlink } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { withServiceUpdateGate } from './service-update-gate.mjs';
+import { DEFAULT_DASHBOARD_PORT } from './dashboard-auth.mjs';
 
 export const SERVICE_INSTANCE_PROTOCOL = 1;
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -63,6 +65,7 @@ async function ensureRegistry(directory, create = true) {
     const receipt = { name: 'omp-spectre', resource: 'service-instance-registry', schemaVersion: 1, id: randomUUID(), device: String(info.dev), inode: String(info.ino) };
     await writeFileExclusive(join(directory, REGISTRY_RECEIPT), `${JSON.stringify(receipt)}\n`);
   }
+  assertRegistryReceipt(directory);
   return true;
 }
 
@@ -79,6 +82,18 @@ function canonicalPath(file) {
 async function writeFileExclusive(path, content) {
   const file = await open(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
   try { await file.writeFile(content); await file.sync(); } finally { await file.close(); }
+}
+
+function assertRegistryReceipt(directory) {
+  const info = lstatSync(directory);
+  if (info.isSymbolicLink() || !info.isDirectory() || realpathSync(directory) !== directory || (info.mode & 0o077) !== 0 || info.uid !== process.getuid()) throw new Error('SPECTRE service registry is not owner-only');
+  const receiptPath = join(directory, REGISTRY_RECEIPT);
+  const receiptInfo = lstatSync(receiptPath, { throwIfNoEntry: false });
+  if (!receiptInfo || receiptInfo.isSymbolicLink() || !receiptInfo.isFile() || receiptInfo.size > 4096 || (receiptInfo.mode & 0o077) !== 0 || receiptInfo.uid !== process.getuid()) throw new Error('SPECTRE service registry ownership receipt is invalid');
+  const receipt = JSON.parse(readFileSync(receiptPath, 'utf8'));
+  if (receipt.name !== 'omp-spectre' || receipt.resource !== 'service-instance-registry' || receipt.schemaVersion !== 1 ||
+      !/^[0-9a-f-]{36}$/.test(receipt.id) || receipt.device !== String(info.dev) || receipt.inode !== String(info.ino)) throw new Error('SPECTRE service registry ownership receipt does not match its directory');
+  return { info, receiptInfo, receiptPath, receipt };
 }
 
 export function inspectServiceRegistryOwnership() {
@@ -118,6 +133,108 @@ export function inspectServiceRegistryOwnership() {
         : { path, status: 'unverified', reason: 'service registry ownership could not be verified' };
     }
   }
+}
+async function assertLoopbackPortFree(port) {
+  if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('dashboard port cannot be verified; refusing registry recovery');
+  const server = createServer();
+  await new Promise((resolve, reject) => {
+    server.once('error', error => reject(error));
+    server.listen({ host: '127.0.0.1', port, exclusive: true }, () => {
+      server.close(error => error ? reject(error) : resolve());
+    });
+  }).catch(error => {
+    throw new Error(error.code === 'EADDRINUSE'
+      ? `dashboard loopback port ${port} is occupied; refusing registry recovery`
+      : `dashboard loopback port ${port} could not be verified; refusing registry recovery`, { cause: error });
+  });
+}
+
+export async function recoverEmptyServiceRegistry({ port = DEFAULT_DASHBOARD_PORT } = {}) {
+  return withServiceUpdateGate(async () => {
+    if (process.platform !== 'linux') throw new Error('cannot verify SPECTRE service processes on this platform; refusing registry recovery');
+    const directory = serviceRegistryPath();
+    const parent = dirname(directory);
+    const parentInfo = lstatSync(parent);
+    if (parentInfo.isSymbolicLink() || !parentInfo.isDirectory() || realpathSync(parent) !== parent ||
+        (parentInfo.mode & 0o077) !== 0 || parentInfo.uid !== process.getuid()) throw new Error('SPECTRE registry parent ownership or permissions are invalid');
+    const directoryInfo = lstatSync(directory);
+    if (directoryInfo.isSymbolicLink() || !directoryInfo.isDirectory() || realpathSync(directory) !== directory ||
+        (directoryInfo.mode & 0o077) !== 0 || directoryInfo.uid !== process.getuid()) throw new Error('SPECTRE service registry is not owner-only');
+    const names = await readdir(directory);
+    if (names.length !== 1 || names[0] !== REGISTRY_RECEIPT) throw new Error('SPECTRE service registry is not empty apart from its ownership receipt; refusing recovery');
+    const receiptPath = join(directory, REGISTRY_RECEIPT);
+    const receiptInfo = lstatSync(receiptPath);
+    if (receiptInfo.isSymbolicLink() || !receiptInfo.isFile() || receiptInfo.size > 4096 ||
+        (receiptInfo.mode & 0o077) !== 0 || receiptInfo.uid !== process.getuid()) throw new Error('SPECTRE ownership receipt is not a private regular file; refusing recovery');
+    const receiptBytes = await readFile(receiptPath);
+    let receipt;
+    try { receipt = JSON.parse(receiptBytes.toString('utf8')); } catch { throw new Error('SPECTRE ownership receipt is malformed; refusing recovery'); }
+    const expectedKeys = ['device', 'id', 'inode', 'name', 'resource', 'schemaVersion'];
+    if (!receipt || Object.keys(receipt).sort().join(',') !== expectedKeys.join(',') ||
+        receipt.name !== 'omp-spectre' || receipt.resource !== 'service-instance-registry' || receipt.schemaVersion !== 1 ||
+        !/^[0-9a-f-]{36}$/.test(receipt.id) || !/^\d+$/.test(receipt.device) ||
+        receipt.device === String(directoryInfo.dev) || receipt.inode !== String(directoryInfo.ino)) {
+      throw new Error('SPECTRE receipt is not an empty device-mismatch stale receipt; refusing recovery');
+    }
+    const journalPath = join(parent, 'lifecycle-journal.json');
+    if (lstatSync(journalPath, { throwIfNoEntry: false })) throw new Error('SPECTRE lifecycle transaction is active; refusing registry recovery');
+    const processes = await findUnfencedServiceProcesses(new Set());
+    if (processes.length) throw new Error('an unregistered SPECTRE service process is present; refusing registry recovery');
+    await assertLoopbackPortFree(port);
+    const finalNames = await readdir(directory);
+    const finalInfo = lstatSync(receiptPath);
+    if (finalNames.length !== 1 || finalNames[0] !== REGISTRY_RECEIPT ||
+        finalInfo.dev !== receiptInfo.dev || finalInfo.ino !== receiptInfo.ino ||
+        !(await readFile(receiptPath)).equals(receiptBytes)) throw new Error('SPECTRE registry changed during recovery checks; refusing mutation');
+
+    const receiptSha256 = createHash('sha256').update(receiptBytes).digest('hex');
+    const suffix = randomUUID();
+    const backupPath = join(parent, `${REGISTRY_RECEIPT}.backup-${suffix}`);
+    const quarantinePath = join(parent, `${REGISTRY_RECEIPT}.quarantine-${suffix}`);
+    await writeFileExclusive(backupPath, receiptBytes);
+    const backupInfo = await lstat(backupPath);
+    if (!backupInfo.isFile() || backupInfo.isSymbolicLink() || backupInfo.uid !== process.getuid() ||
+        (backupInfo.mode & 0o077) !== 0 || !(await readFile(backupPath)).equals(receiptBytes)) {
+      throw new Error('SPECTRE ownership receipt backup could not be verified; registry unchanged');
+    }
+    await link(receiptPath, quarantinePath);
+    const quarantineInfo = await lstat(quarantinePath);
+    if (quarantineInfo.dev !== receiptInfo.dev || quarantineInfo.ino !== receiptInfo.ino ||
+        !(await readFile(quarantinePath)).equals(receiptBytes)) throw new Error('SPECTRE receipt quarantine could not be verified; registry unchanged');
+    await unlink(receiptPath);
+    const freshReceipt = {
+      name: 'omp-spectre',
+      resource: 'service-instance-registry',
+      schemaVersion: 1,
+      id: randomUUID(),
+      device: String(directoryInfo.dev),
+      inode: String(directoryInfo.ino),
+    };
+    const temporaryPath = join(directory, `.${REGISTRY_RECEIPT}.${randomUUID()}.tmp`);
+    try {
+      await writeFileExclusive(temporaryPath, `${JSON.stringify(freshReceipt)}\n`);
+      await link(temporaryPath, receiptPath);
+      await unlink(temporaryPath);
+    } catch (error) {
+      await rm(temporaryPath, { force: true });
+      if (!lstatSync(receiptPath, { throwIfNoEntry: false })) {
+        try { await link(quarantinePath, receiptPath); } catch {}
+      }
+      throw error;
+    }
+    const ownership = inspectServiceRegistryOwnership();
+    if (ownership.status !== 'verified') throw new Error('fresh SPECTRE service registry receipt could not be verified');
+    return {
+      schema_version: '1.0',
+      status: 'recovered',
+      registry_path: directory,
+      receipt_path: ownership.receiptPath,
+      receipt_sha256: ownership.receiptSha256,
+      backup_path: backupPath,
+      quarantine_path: quarantinePath,
+      backup_sha256: receiptSha256,
+    };
+  });
 }
 
 async function readJson(path) {
@@ -164,6 +281,21 @@ async function processArgs(pid) {
   try { return (await readFile(`/proc/${pid}/cmdline`)).toString().split('\0').filter(Boolean); }
   catch (error) { if (error.code === 'ENOENT' || error.code === 'ESRCH') return null; throw error; }
 }
+async function findUnfencedServiceProcesses(registered) {
+  const unfenced = [];
+  if (process.platform === 'linux') {
+    for (const entry of await readdir('/proc', { withFileTypes: true })) {
+      if (!entry.isDirectory() || !/^\d+$/.test(entry.name)) continue;
+      const pid = Number(entry.name);
+      const starttime = processStat(pid);
+      if (!starttime || registered.has(`${pid}:${starttime}`)) continue;
+      const args = await processArgs(pid);
+      const script = args?.[1] && SCRIPT_NAMES.has(args[1].slice(args[1].lastIndexOf('/') + 1)) ? args[1] : null;
+      if (script) unfenced.push({ pid, starttime, serviceName: script.slice(script.lastIndexOf('/') + 1), reason: 'missing-current-protocol-registry-record' });
+    }
+  }
+  return unfenced;
+}
 
 export async function inspectServiceInstances() {
   const directory = serviceRegistryPath();
@@ -183,17 +315,6 @@ export async function inspectServiceInstances() {
     rows.push(row);
   }
   const registered = new Set(rows.map(row => `${row.pid}:${row.starttime}`));
-  const unfenced = [];
-  if (process.platform === 'linux') {
-    for (const entry of await readdir('/proc', { withFileTypes: true })) {
-      if (!entry.isDirectory() || !/^\d+$/.test(entry.name)) continue;
-      const pid = Number(entry.name);
-      const starttime = processStat(pid);
-      if (!starttime || registered.has(`${pid}:${starttime}`)) continue;
-      const args = await processArgs(pid);
-      const script = args?.[1] && SCRIPT_NAMES.has(args[1].slice(args[1].lastIndexOf('/') + 1)) ? args[1] : null;
-      if (script) unfenced.push({ pid, starttime, serviceName: script.slice(script.lastIndexOf('/') + 1), reason: 'missing-current-protocol-registry-record' });
-    }
-  }
+  const unfenced = await findUnfencedServiceProcesses(registered);
   return { instances: rows, unfenced };
 }

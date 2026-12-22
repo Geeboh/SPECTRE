@@ -86,6 +86,7 @@ node bin/spectre.mjs dashboard --lan --host 192.168.1.20 --port 4173 --tls-cert 
 The dashboard help lists `--lan`, `--tls-cert PATH`, `--tls-key PATH`, `--rotate-token`, `--host`, `--port`, `--config` and `--data`. There is no plaintext LAN mode.
 The dashboard binds to `127.0.0.1` by default. A non-loopback bind requires `--lan` and both TLS files.
 Readiness JSON reports whether HTTPS is active; it does not advertise an insecure-LAN mode.
+For an empty receipt with a device mismatch, check `spectre status`, confirm no lifecycle transaction or SPECTRE service is active, and check the dashboard port. Then run `spectre service-registry recover-empty --json` before `spectre dashboard`. Recovery preserves a byte-identical private backup and quarantines only that receipt. It refuses extra registry contents, active services or transactions, malformed receipts, and occupied ports; it does not replace dashboard credentials or the state database.
 Use `--rotate-token` to replace the administrator token in an existing config. The new token prints after the server listens.
 The dashboard and loopback-only service share a private SQLite state database. The first start prints one administrator token after the server listens.
 Save the token securely. The config stores token hashes and server-bound roles. Client-supplied role headers do not set permissions.

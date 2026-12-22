@@ -11,10 +11,11 @@ const isProductDiagnostics = command === 'selftest' || (command === 'doctor' && 
 const isDashboard = command === 'dashboard' || command === 'lab';
 const isDataCommand = command === 'backup' || command === 'restore';
 const isLifecycleCommand = command === 'install' || command === 'update' || command === 'uninstall';
+const isServiceRegistryCommand = command === 'service-registry';
 const isEvidenceCommand = command === 'evidence';
 const isBenchmarkCommand = command === 'benchmark';
 const action = mapping[command];
-if (!isStatus && !isDashboard && !isDataCommand && !isLifecycleCommand && !isEvidenceCommand && !isBenchmarkCommand && !isProductDiagnostics && !action) {
+if (!isStatus && !isDashboard && !isDataCommand && !isLifecycleCommand && !isServiceRegistryCommand && !isEvidenceCommand && !isBenchmarkCommand && !isProductDiagnostics && !action) {
   console.error(`ERROR: unsupported spectre command ${command}`);
   process.exit(2);
 }
@@ -24,8 +25,8 @@ if (command === 'version') {
 }
 
 const bin = dirname(fileURLToPath(import.meta.url));
-const runner = resolve(bin, isStatus ? 'spectre-status.mjs' : isDashboard ? 'spectre-dashboard.mjs' : isDataCommand || isEvidenceCommand ? 'spectre-data.mjs' : isLifecycleCommand ? 'spectre-lifecycle.mjs' : isBenchmarkCommand ? '../scripts/benchmark-m3.mjs' : isProductDiagnostics ? '../src/spectre-selftest.mjs' : '../src/spectre-qa.mjs');
-const forwardedArgs = isDashboard || isStatus ? args : isDataCommand || isLifecycleCommand || isEvidenceCommand ? [command, ...args] : isBenchmarkCommand ? args : isProductDiagnostics ? [command, ...args] : [action, ...args];
+const runner = resolve(bin, isStatus ? 'spectre-status.mjs' : isDashboard ? 'spectre-dashboard.mjs' : isServiceRegistryCommand ? 'spectre-registry.mjs' : isDataCommand || isEvidenceCommand ? 'spectre-data.mjs' : isLifecycleCommand ? 'spectre-lifecycle.mjs' : isBenchmarkCommand ? '../scripts/benchmark-m3.mjs' : isProductDiagnostics ? '../src/spectre-selftest.mjs' : '../src/spectre-qa.mjs');
+const forwardedArgs = isDashboard || isStatus ? args : isServiceRegistryCommand ? args : isDataCommand || isLifecycleCommand || isEvidenceCommand ? [command, ...args] : isBenchmarkCommand ? args : isProductDiagnostics ? [command, ...args] : [action, ...args];
 if (isDashboard) {
   const child = spawn(process.execPath, [runner, ...forwardedArgs], { cwd: process.cwd(), stdio: 'inherit' });
   const stopChild = signal => child.kill(signal);

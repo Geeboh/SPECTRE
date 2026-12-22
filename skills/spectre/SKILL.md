@@ -36,7 +36,8 @@ SPECTRE provides browser QA and Live Lab through one OMP plugin.
 - Candidate agents may edit only their own CSS scratchpads. They must not edit shared application source. Use bounded sequential work when OMP `task` is unavailable. Only the integrator may promote accepted changes to source.
 - Promote only reviewed candidate CSS through the SPECTRE source-promotion flow. A fresh browser without injected styles must verify the resulting source.
 - Dashboard page pixels are authenticated, session-scoped data. Do not make them public or expose raw CDP access.
-- If Live Lab reports missing dashboard auth, check `spectre status`; use `spectre dashboard` for first startup only when no existing or ambiguous SPECTRE service is present. Preserve existing or unclear config, data, and services; do not repair their ownership receipt. Treat any first-start operator token as secret.
+- When status reports an unverified service registry, use `spectre service-registry recover-empty --json` only for a receipt-only device mismatch with no active service, lifecycle transaction, or listener. Recovery preserves the receipt backup and refuses ambiguous or non-empty state. Then use `spectre dashboard`.
+- If Live Lab reports missing dashboard auth, check `spectre status`. Use `spectre dashboard` only when no service is active or ambiguous; use registry recovery only when its strict receipt-only checks pass. Preserve unclear config and data. Treat any first-start operator token as a secret.
 
 ## Verification
 

@@ -3,11 +3,10 @@ import https from 'node:https';
 import { chmod, lstat, mkdir, unlink } from 'node:fs/promises';
 import { randomBytes } from 'node:crypto';
 import { networkInterfaces } from 'node:os';
-import { credentialForDashboardHash, credentialForDashboardToken, isAllowedDashboardHost, isPrivateIpv4, validateDashboardCredentials } from './dashboard-auth.mjs';
+import { DEFAULT_DASHBOARD_PORT, credentialForDashboardHash, credentialForDashboardToken, isAllowedDashboardHost, isPrivateIpv4, validateDashboardCredentials } from './dashboard-auth.mjs';
 import { DASHBOARD_HTML } from './dashboard-ui.mjs';
 
 const MAX_LAB_BODY_BYTES = 64 * 1024;
-const DEFAULT_PORT = 4173;
 
 export function discoverLanHost() {
   for (const entries of Object.values(networkInterfaces())) {
@@ -239,7 +238,7 @@ function validateDashboardTls(tls) {
   }
 }
 
-export async function startDashboard({ host = '127.0.0.1', port = DEFAULT_PORT, credentials, overview, sessionManager, jobManager, store, sessions, runs, evidence, settings = {}, onSettingsChange, livePreview, liveLab, lifecycle, tls, promotionRuntimePaths } = {}) {
+export async function startDashboard({ host = '127.0.0.1', port = DEFAULT_DASHBOARD_PORT, credentials, overview, sessionManager, jobManager, store, sessions, runs, evidence, settings = {}, onSettingsChange, livePreview, liveLab, lifecycle, tls, promotionRuntimePaths } = {}) {
   if (!isAllowedDashboardHost(host)) throw new Error('dashboard host must be loopback or a private IPv4 interface');
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('dashboard port must be an integer from 0 to 65535');
   validateDashboardCredentials(credentials);
