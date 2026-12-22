@@ -8,7 +8,7 @@ import { spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 const managedRequire = createRequire(import.meta.url);
 
-const QA_ENGINE_VERSION = '3.0.0-rc.3';
+const QA_ENGINE_VERSION = '3.0.0-rc.4';
 const ROOT = process.cwd();
 const DIR = resolve(ROOT, '.playwright-fast');
 const args = process.argv.slice(2);

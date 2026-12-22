@@ -10,7 +10,7 @@ From the canonical SPECTRE project root, run plain `omp` to start or resume work
 
 For direct checks, run `node bin/spectre.mjs version`, `node bin/spectre.mjs doctor --json` and `node bin/spectre.mjs selftest --json`. Inside OMP, use `spectre_manage` for QA or `/spectre` to delegate QA and Live Lab workflows. Restart long-running OMP processes after changing plugin registration.
 
-If the tools are missing, verify the active OMP profile and `omp plugin list --scope user`; do not use removed `pw-fast` or `pw-smart` preview commands.
+If tools are missing, verify the active OMP profile and `omp plugin list --scope user`; use only supported SPECTRE commands and skill guidance.
 
 ## Regression tests
 
@@ -104,7 +104,7 @@ node bin/spectre.mjs benchmark --iterations 20 --out ./artifacts/spectre-benchma
 
 The report records package, commit, browser, cache, and fixture facts, cold and warm trials, CPU and RSS observations, failures, retries, and the output artifact hash. Token counts are marked unavailable. This command reports a baseline only and makes no speedup claim.
 
-The RC2 service supports current SPECTRE CLI and browser-session workflows; it does not retain the removed preview `pw-smart` or `/pw-fast` entry points. Dashboard writes remain authenticated and LAN access requires TLS. This remains a prerelease, not GA.
+The RC2 migration note is historical; the current SPECTRE CLI and browser-session workflow use only SPECTRE-owned public entrypoints. Dashboard writes remain authenticated and LAN access requires TLS. This remains a prerelease, not GA.
 
 ## Direct CLI from project root
 

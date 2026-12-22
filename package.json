@@ -1,6 +1,6 @@
 {
   "name": "omp-spectre",
-  "version": "3.0.0-rc.3",
+  "version": "3.0.0-rc.4",
   "private": true,
   "license": "MIT",
   "description": "SPECTRE browser QA and live design lab for OMP",
@@ -16,7 +16,7 @@
   "files": [
     "src",
     "bin",
-    "skills",
+    "skills/spectre",
     "docs/release-3.0.0-rc.3.md",
     "README.md",
     "AGENTS.snippet.md",

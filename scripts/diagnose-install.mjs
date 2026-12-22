@@ -7,7 +7,7 @@ import { existsSync, lstatSync, realpathSync, readdirSync, readFileSync } from '
 import { homedir } from 'node:os';
 import { resolve, join, dirname } from 'node:path';
 
-const EXPECTED = '3.0.0-rc.3';
+const EXPECTED = '3.0.0-rc.4';
 const PLUGIN = 'omp-spectre';
 const LEGACY_PLUGIN = 'omp-playwright-fast';
 const LEGACY_MARKERS = ['playwright_fast', 'Playwright Fast QA', 'playwright-fast'];

@@ -13,7 +13,7 @@ import { SessionManager } from './session-manager.mjs';
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', '::1']);
 const MAX_URL_LENGTH = 2048;
 const MAX_RESPONSE_BYTES = 64 * 1024;
-export const SERVICE_VERSION = '3.0.0-rc.3';
+export const SERVICE_VERSION = '3.0.0-rc.4';
 const VALID_RUN_PROFILES = new Set(['quick', 'smoke', 'affected', 'failed', 'matrix', 'full']);
 const VALID_RUN_ENGINES = new Set(['chromium', 'firefox', 'webkit', 'all']);
 // shortcut: Replay stays process-local; persist a bounded ledger only if cross-restart replay is required.

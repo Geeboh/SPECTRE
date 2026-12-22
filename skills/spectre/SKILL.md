@@ -16,6 +16,7 @@ SPECTRE provides browser QA and Live Lab through one OMP plugin.
 - In Mode C, use `/spectre test --profile matrix` only for configured native browser projects. Confirm the existing project config includes required engines.
 - Use `/spectre debug --lines 80` to inspect captured console output.
 - Prefer `spectre` CLI equivalents for repeatable shell workflows. Report skipped tests, selected scope, failures, and evidence paths accurately.
+- `affected` selection is conservative and can fall back to the full selected-browser suite; zero selected tests are not a pass.
 
 ## Browser QA modes
 

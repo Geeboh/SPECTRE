@@ -33,7 +33,7 @@ if [[ "$MODE" == plugin ]]; then
  "$NODE_BIN" "$HERE/scripts/diagnose-install.mjs" || true
  if command -v omp >/dev/null; then
   echo 'IMPORTANT: Quit running OMP instances and START A NEW OMP PROCESS to load the new extension.'
-  echo 'In new OMP: /spectre version (must say SPECTRE v3.0.0-rc.3); then /spectre doctor.'
+  echo 'In new OMP: /spectre version (must say SPECTRE v3.0.0-rc.4); then /spectre doctor.'
  else
   echo 'SPECTRE is installed in standalone mode. OMP plugin commands and tools are unavailable.'
  fi

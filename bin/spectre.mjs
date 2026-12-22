@@ -19,7 +19,7 @@ if (!isStatus && !isDashboard && !isDataCommand && !isLifecycleCommand && !isEvi
   process.exit(2);
 }
 if (command === 'version') {
-  console.log('SPECTRE v3.0.0-rc.3; qa_engine=v3.0.0-rc.3');
+  console.log('SPECTRE v3.0.0-rc.4; qa_engine=v3.0.0-rc.4');
   process.exit(0);
 }
 

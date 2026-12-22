@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { test } from 'node:test';
-
-const adapter = resolve(import.meta.dirname, '../bin/spectre.mjs');
-const runner = resolve(import.meta.dirname, '../src/spectre-qa.mjs');
+const root = resolve(import.meta.dirname, '..');
+const adapter = resolve(root, 'bin/spectre.mjs');
+const runner = resolve(root, 'src/spectre-qa.mjs');
+const packageVersion = JSON.parse(readFileSync(resolve(root, 'package.json'), 'utf8')).version;
 
 function call(file, args, cwd) {
   return spawnSync(process.execPath, [file, ...args], { cwd, encoding: 'utf8' });
@@ -27,7 +28,7 @@ test('M1 compatibility adapter preserves version and doctor results', () => {
   try {
     const version = call(adapter, ['version'], root);
     assert.equal(version.status, 0);
-    assert.equal(version.stdout, 'SPECTRE v3.0.0-rc.3; qa_engine=v3.0.0-rc.3\n');
+    assert.equal(version.stdout, `SPECTRE v${packageVersion}; qa_engine=v${packageVersion}\n`);
 
     const doctor = call(adapter, ['doctor'], root);
     const legacyDoctor = call(runner, ['doctor'], root);

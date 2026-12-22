@@ -21,6 +21,10 @@ test('update check is read-only and apply keeps a rollback backup', () => {
     mkdirSync(oldVersion);
     mkdirSync(staged);
     writeFileSync(join(oldVersion, 'version'), 'old');
+    mkdirSync(join(oldVersion, 'bin'));
+    mkdirSync(join(oldVersion, 'skills', 'playwright-fast'), { recursive: true });
+    writeFileSync(join(oldVersion, 'bin', 'pw-smart.mjs'), 'legacy wrapper');
+    writeFileSync(join(oldVersion, 'skills', 'playwright-fast', 'SKILL.md'), 'legacy skill');
     writeFileSync(join(staged, 'version'), 'new');
     symlinkSync(oldVersion, target);
     const before = readFileSync(join(oldVersion, 'version'), 'utf8');
@@ -32,6 +36,10 @@ test('update check is read-only and apply keeps a rollback backup', () => {
     assert.equal(applied.status, 0, applied.stderr);
     assert.equal(readFileSync(join(target, 'version'), 'utf8'), 'new');
     assert.equal(readFileSync(join(`${target}.backup`, 'version'), 'utf8'), 'old');
+    assert.equal(existsSync(join(target, 'bin', 'pw-smart.mjs')), false);
+    assert.equal(existsSync(join(target, 'skills', 'playwright-fast')), false);
+    assert.equal(readFileSync(join(`${target}.backup`, 'bin', 'pw-smart.mjs'), 'utf8'), 'legacy wrapper');
+    assert.equal(readFileSync(join(`${target}.backup`, 'skills', 'playwright-fast', 'SKILL.md'), 'utf8'), 'legacy skill');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
