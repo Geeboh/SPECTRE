@@ -1211,6 +1211,7 @@ async function lifecycleInstall(sourceValue, updating, authorizeLegacyPath = nul
   }
   const inventory = ompInventory({ allowMissing: true });
   const previous = currentInstall(roots, inventory);
+  if (previous) updating = true;
   const targetIntegrationMode = inventory === null ? 'standalone' : 'registered';
   const pendingLegacy = inventory && !updating && !previous ? legacyRegistration(inventory) : null;
   if (pendingLegacy && !authorizeLegacyPath) fail(`legacy install found at ${pendingLegacy.path}; preserve it or pass --authorize-legacy-path ${pendingLegacy.path} to migrate this exact registration`);

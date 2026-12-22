@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { spawn, spawnSync } from 'node:child_process';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -8,7 +8,7 @@ import { startSelfTestFixture } from '../src/selftest/fixture-server.mjs';
 
 const packageRoot = resolve(import.meta.dirname, '..');
 
-test('clean install provisions owned Chromium for S0 and Mode A with no external browser cache', { timeout: 360_000 }, async () => {
+test('clean install and failed update retain generation-owned Chromium cache', { timeout: 360_000 }, async () => {
   const root = mkdtempSync(join(tmpdir(), 'spectre-browser-cache-install-'));
   const home = join(root, 'home');
   mkdirSync(home, { recursive: true, mode: 0o700 });
@@ -93,6 +93,32 @@ test('clean install provisions owned Chromium for S0 and Mode A with no external
     assert.equal(report.cleanup.status, 'verified');
     assert.deepEqual(readdirSync(consumer), []);
     for (const viewport of Object.values(report.viewports)) assert.ok(existsSync(join(report.evidence_directory, viewport.screenshot)));
+    const oldCacheReceipt = readFileSync(join(cachePath, '.spectre-browser-cache.json'));
+    const updatePack = join(root, 'update-pack');
+    const updateSource = join(root, 'update-source');
+    mkdirSync(updatePack);
+    mkdirSync(updateSource);
+    const packed = spawnSync('/usr/bin/npm', ['pack', '--json', '--ignore-scripts', '--pack-destination', updatePack, packageRoot], {
+      cwd: packageRoot, env, encoding: 'utf8', timeout: 120_000, maxBuffer: 4 * 1024 * 1024,
+    });
+    assert.equal(packed.status, 0, packed.stderr || packed.stdout);
+    const archive = join(updatePack, JSON.parse(packed.stdout)[0].filename);
+    const extracted = spawnSync('/usr/bin/tar', ['-xzf', archive, '-C', updateSource, '--strip-components=1'], {
+      encoding: 'utf8', timeout: 60_000, maxBuffer: 1024 * 1024,
+    });
+    assert.equal(extracted.status, 0, extracted.stderr);
+    writeFileSync(join(updateSource, 'package-lock.json'), readFileSync(join(packageRoot, 'package-lock.json')), { flag: 'wx' });
+    const readmePath = join(updateSource, 'README.md');
+    writeFileSync(readmePath, `${readFileSync(readmePath, 'utf8')}\\nPrivate cache rollback fixture.\\n`);
+
+    const failedUpdate = spawnSync(process.execPath, [installedCli, 'install', '--source', updateSource], {
+      cwd: consumer, env: { ...env, SPECTRE_TEST_FAIL_ACTIVATION: '1' }, encoding: 'utf8', timeout: 300_000, maxBuffer: 4 * 1024 * 1024,
+    });
+    assert.notEqual(failedUpdate.status, 0, failedUpdate.stdout);
+    assert.match(`${failedUpdate.stdout}\\n${failedUpdate.stderr}`, /activation failed by test request/);
+    assert.deepEqual(readFileSync(join(installRoot, 'browser-cache', '.spectre-browser-cache.json')), oldCacheReceipt);
+    const remainingGenerations = readdirSync(generations).filter(name => !name.startsWith('.'));
+    assert.deepEqual(remainingGenerations, [roots[0]]);
   } finally {
     await fixture?.stop();
     rmSync(root, { recursive: true, force: true });
