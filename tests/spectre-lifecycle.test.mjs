@@ -73,7 +73,8 @@ test('public update rejects incompatible candidates before lifecycle state chang
   mkdirSync(join(source, 'bin'), { recursive: true });
   try {
     const manifest = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
-    writeFileSync(join(source, 'bin', 'spectre.mjs'), '#!/usr/bin/env node\\n');
+    const marker = join(dir, 'incoming-code-ran');
+    writeFileSync(join(source, 'bin', 'spectre.mjs'), `#!/usr/bin/env node\nimport { writeFileSync } from 'node:fs';\nwriteFileSync(${JSON.stringify(marker)}, 'ran');\n`);
     writeFileSync(join(source, 'package-lock.json'), readFileSync(join(root, 'package-lock.json')));
     const env = { HOME: home, XDG_CONFIG_HOME: join(dir, 'config'), XDG_DATA_HOME: join(dir, 'data'), XDG_STATE_HOME: join(dir, 'state') };
 
@@ -90,6 +91,14 @@ test('public update rejects incompatible candidates before lifecycle state chang
     assert.notEqual(launcher.status, 0);
     assert.match(launcher.stderr, /requires SPECTRE launcher 3\.0\.0-rc\.5 or later/);
     assert.equal(existsSync(join(dir, 'state', 'spectre', 'lifecycle.json')), false);
+    manifest.spectre.updateContract.minimumLauncherVersion = '3.0.0-rc.4';
+    writeFileSync(join(source, 'package.json'), JSON.stringify(manifest));
+    const lockFile = join(source, 'package-lock.json');
+    writeFileSync(lockFile, `${readFileSync(lockFile, 'utf8')}\n`);
+    const tampered = run(dir, ['update', '--source', source], env);
+    assert.notEqual(tampered.status, 0);
+    assert.match(tampered.stderr, /candidate package lockfile digest does not match its update contract/);
+    assert.equal(existsSync(marker), false);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

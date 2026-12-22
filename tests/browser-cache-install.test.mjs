@@ -142,7 +142,7 @@ test('clean install and changed-provisioning public update preserve owned Chromi
     const npmWrapper = join(npmBin, 'npm');
     writeFileSync(npmWrapper, `#!/bin/sh\nprintf '%s\\n' "$*" >> "$SPECTRE_TEST_NPM_LOG"\nexec ${JSON.stringify(npmPath)} "$@"\n`);
     chmodSync(npmWrapper, 0o700);
-    const updateEnv = { ...env, PATH: `${npmBin}${delimiter}${env.PATH}`, SPECTRE_TEST_NPM_LOG: npmLog, SPECTRE_TEST_NPM_BIN: npmBin };
+    const updateEnv = { ...env, PATH: `${npmBin}${delimiter}${env.PATH}`, SPECTRE_TEST_NPM_LOG: npmLog, SPECTRE_TEST_NPM_BIN: npmBin, SPECTRE_INTERNAL_UPDATE_HANDOFF: '1' };
     const incompatibleSource = join(root, 'incompatible-source');
     mkdirSync(join(incompatibleSource, 'bin'), { recursive: true });
     const incompatibleManifest = JSON.parse(readFileSync(join(updateSource, 'package.json'), 'utf8'));

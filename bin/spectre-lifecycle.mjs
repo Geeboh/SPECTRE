@@ -665,8 +665,13 @@ function readPackage(value) {
   if (!statOrNull(packageFile)?.isFile() || lstatSync(packageFile).isSymbolicLink() || !statOrNull(entryFile)?.isFile() || lstatSync(entryFile).isSymbolicLink()) fail('--source package must contain regular package.json and bin/spectre.mjs files');
   const manifest = readJson(packageFile, 'source package manifest');
   if (manifest.name !== PLUGIN_NAME || typeof manifest.version !== 'string' || !manifest.version) fail(`--source package must declare name ${PLUGIN_NAME} and a version`);
-  const lock = readJson(join(source, 'package-lock.json'), 'SPECTRE source package lockfile');
-  return { source: realpathSync(source), version: manifest.version, updateContract: manifest.spectre?.updateContract, engines: manifest.engines, lockfileVersion: lock.lockfileVersion, lock };
+  const lockFile = join(source, 'package-lock.json');
+  if (!statOrNull(lockFile)?.isFile() || lstatSync(lockFile).isSymbolicLink()) fail('SPECTRE source package lockfile must be a regular file');
+  const lockBytes = readFileSync(lockFile);
+  let lock;
+  try { lock = JSON.parse(lockBytes); } catch { fail('SPECTRE source package lockfile is missing or invalid'); }
+  const lockSha512 = createHash('sha512').update(lockBytes).digest('hex');
+  return { source: realpathSync(source), version: manifest.version, updateContract: manifest.spectre?.updateContract, engines: manifest.engines, lockfileVersion: lock.lockfileVersion, lock, lockBytes, lockSha512 };
 }
 
 function versionTuple(value) {
@@ -678,10 +683,13 @@ function validateUpdateCompatibility(packageInfo) {
   const contract = packageInfo.updateContract;
   if (!contract || contract.schemaVersion !== 1 || contract.entrypoint !== 'bin/spectre.mjs' ||
       contract.requiredNodeMajor !== 24 || packageInfo.engines?.node !== '>=24' ||
-      contract.lockfileVersion !== 3 || packageInfo.lockfileVersion !== 3 || contract.provenance !== 'npm-pack-sha512' ||
+      contract.lockfileVersion !== 3 || packageInfo.lockfileVersion !== 3 ||
+      typeof contract.packageLockSha512 !== 'string' ||
+      contract.provenance !== 'npm-pack-sha512' ||
       typeof contract.minimumLauncherVersion !== 'string' || contract.platform !== `${process.platform}-${process.arch}`) {
     fail('candidate package has no compatible SPECTRE update contract');
   }
+  if (contract.packageLockSha512 !== packageInfo.lockSha512) fail('candidate package lockfile digest does not match its update contract');
   const minimum = versionTuple(contract.minimumLauncherVersion);
   const running = versionTuple(readJson(new URL('../package.json', import.meta.url), 'running SPECTRE package manifest').version);
   if (!minimum || !running || running.some((part, index) => part < minimum[index] && running.slice(0, index).every((value, prior) => value === minimum[prior]))) {
@@ -1056,7 +1064,10 @@ function packPackage(source, version, packDirectory) {
   const sourceLock = join(source, 'package-lock.json');
   const lockInfo = statOrNull(sourceLock);
   if (!lockInfo?.isFile() || lockInfo.isSymbolicLink()) throw new Error('SPECTRE source package must include a regular package-lock.json');
-  const lock = readJson(sourceLock, 'SPECTRE source package lockfile');
+  const lockBytes = readFileSync(sourceLock);
+  const lock = JSON.parse(lockBytes);
+  const sourceManifest = readJson(join(source, 'package.json'), 'SPECTRE source package manifest');
+  if (sourceManifest.spectre?.updateContract?.packageLockSha512 !== createHash('sha512').update(lockBytes).digest('hex')) throw new Error('SPECTRE source package lockfile digest does not match its update contract');
   if (lock.lockfileVersion !== 3 || lock.name !== PLUGIN_NAME || lock.version !== version || lock.packages?.['']?.name !== PLUGIN_NAME || lock.packages[''].version !== version) throw new Error('SPECTRE package lockfile identity or version is incompatible');
   const packed = spawnSync('npm', ['pack', '--json', '--ignore-scripts', '--pack-destination', packDirectory, source], {
     cwd: source, encoding: 'utf8', timeout: 120_000, maxBuffer: 4 * 1024 * 1024
@@ -1076,7 +1087,7 @@ function packPackage(source, version, packDirectory) {
   const archiveBytes = readFileSync(archive);
   const integrity = `sha512-${createHash('sha512').update(archiveBytes).digest('base64')}`;
   if (metadata.integrity !== integrity) throw new Error('npm pack artifact integrity is missing or invalid');
-  return { archive, lock: readFileSync(sourceLock), sha256: createHash('sha256').update(archiveBytes).digest('hex'), integrity };
+  return { archive, lock: lockBytes, sha256: createHash('sha256').update(archiveBytes).digest('hex'), integrity };
 }
 
 function handoffUpdate(options) {
@@ -1095,6 +1106,7 @@ function handoffUpdate(options) {
     writeFileSync(join(candidate, 'package-lock.json'), artifact.lock, { flag: 'wx' });
     const verified = readPackage(candidate);
     if (verified.version !== packageInfo.version || verified.lockfileVersion !== packageInfo.lockfileVersion ||
+        verified.lockSha512 !== packageInfo.lockSha512 ||
         verified.engines?.node !== packageInfo.engines?.node || JSON.stringify(verified.updateContract) !== JSON.stringify(packageInfo.updateContract)) {
       fail('packed candidate metadata does not match the validated update contract');
     }
@@ -1108,10 +1120,13 @@ function handoffUpdate(options) {
       version: verified.version,
       warnings: [`candidate archive sha256=${artifact.sha256}`, `candidate integrity=${artifact.integrity}`, `target=${verified.updateContract.platform}`]
     });
-    const args = [entry, 'update', '--source', candidate, ...(options.json ? ['--json'] : [])];
+    const handoffNonce = randomUUID();
+    const args = [entry, 'update', '--source', candidate, '--internal-update-handoff', handoffNonce, ...(options.json ? ['--json'] : [])];
+    const childEnv = { ...process.env, SPECTRE_UPDATE_HANDOFF_NONCE: handoffNonce };
+    delete childEnv.SPECTRE_INTERNAL_UPDATE_HANDOFF;
     const result = spawnSync(process.execPath, args, {
       cwd: process.cwd(),
-      env: { ...process.env, SPECTRE_INTERNAL_UPDATE_HANDOFF: '1' },
+      env: childEnv,
       stdio: 'inherit',
       timeout: 900_000
     });
@@ -1406,15 +1421,15 @@ async function lifecycleInstall(sourceValue, updating, authorizeLegacyPath = nul
 function parseArgs(args) {
   const command = ['install', 'update', 'uninstall'].includes(args[0]) ? args[0] : null;
   const start = command ? 1 : 0;
-  const options = { command, json: false, check: false, apply: false, source: null, target: null, mode: null, data: null, confirmation: null, authorizeLegacyPath: null };
+  const options = { command, json: false, check: false, apply: false, source: null, target: null, mode: null, data: null, confirmation: null, authorizeLegacyPath: null, internalHandoff: null };
   for (let index = start; index < args.length; index++) {
     const arg = args[index];
     if (arg === '--json') { if (options.json) fail('duplicate option --json'); options.json = true; continue; }
     if (arg === '--check') { if (options.check) fail('duplicate option --check'); options.check = true; continue; }
     if (arg === '--apply') { if (options.apply) fail('duplicate option --apply'); options.apply = true; continue; }
     if (arg === '--keep-data' || arg === '--purge') { if (options.mode) fail('choose exactly one uninstall mode'); options.mode = arg === '--purge' ? 'purge-data' : 'keep-data'; continue; }
-    if (['--source', '--target', '--data', '--confirm', '--confirmation', '--authorize-legacy-path'].includes(arg)) {
-      const key = arg === '--confirm' || arg === '--confirmation' ? 'confirmation' : arg === '--authorize-legacy-path' ? 'authorizeLegacyPath' : arg.slice(2);
+    if (['--source', '--target', '--data', '--confirm', '--confirmation', '--authorize-legacy-path', '--internal-update-handoff'].includes(arg)) {
+      const key = arg === '--confirm' || arg === '--confirmation' ? 'confirmation' : arg === '--authorize-legacy-path' ? 'authorizeLegacyPath' : arg === '--internal-update-handoff' ? 'internalHandoff' : arg.slice(2);
       if (options[key] !== null) fail(`duplicate option ${arg}`);
       const value = args[++index];
       if (!value || value.startsWith('-')) fail(`${arg} needs a value`);
@@ -1432,6 +1447,10 @@ async function executeCli(options) {
     console.log('Usage: spectre install --source <local-package-dir> [--authorize-legacy-path <exact-path>]\n       spectre update --source <local-package-dir>\n       spectre uninstall [--keep-data]\n       spectre uninstall --purge --confirm "PURGE SPECTRE DATA"');
     return 0;
   }
+  if (options.internalHandoff !== null &&
+      (options.command !== 'update' || options.check || options.apply || options.internalHandoff !== process.env.SPECTRE_UPDATE_HANDOFF_NONCE)) {
+    fail('invalid internal update handoff');
+  }
   let result;
   if (options.command === 'install') {
     if (!options.source || options.target || options.mode || options.check || options.apply) fail('install requires --source and accepts only --authorize-legacy-path');
@@ -1439,7 +1458,7 @@ async function executeCli(options) {
   } else if (options.command === 'update' && !options.check && !options.apply) {
     if (options.target || options.mode || options.authorizeLegacyPath) fail('update accepts only --source');
     if (!options.source) fail('authorized SPECTRE release source is unavailable; provide --source <local-package-dir>');
-    if (process.env.SPECTRE_INTERNAL_UPDATE_HANDOFF !== '1') return handoffUpdate(options);
+    if (options.internalHandoff === null) return handoffUpdate(options);
     result = await lifecycleInstall(options.source, true);
   } else if (options.command === 'update' || options.check || options.apply) {
     if (options.command === 'uninstall' || options.mode || options.authorizeLegacyPath || (options.check && options.apply)) fail('choose one update action');

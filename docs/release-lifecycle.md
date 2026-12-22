@@ -18,6 +18,7 @@ The documented removal action must remove only SPECTRE-owned components and reta
 
 Record evidence for every advertised target. Do not mark a gate complete without testing the release artifact.
 
+- [ ] Every candidate: test the prior public launcher, changed-provisioning handoff from the corrected launcher, lockfile-tampering rejection before candidate execution, rollback, and state preservation.
 - [x] Linux x86-64 RC2 candidate: clean install and first real Chromium use.
 - [x] Linux x86-64 RC2 candidate: repeat install without duplicate SPECTRE registration.
 - [x] Linux x86-64 RC2 candidate: migrate from v2.0.3 and read back settings and history.
