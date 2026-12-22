@@ -140,7 +140,6 @@ async function startPythonServer(directory) {
     },
   };
 }
-async function assertManagedExploration({ name, url, mode = 'A', withNativePlaywright = false, expectedText }) {
 async function assertManagedCacheRequired({ name, url, mode = 'A', withNativePlaywright = false, expectedText, clickName }) {
   const root = mkdtempSync(join(tmpdir(), `spectre-explore-${name}-`));
   const project = join(root, 'consumer');
@@ -183,6 +182,7 @@ async function assertManagedCacheRequired({ name, url, mode = 'A', withNativePla
 
 test('Mode A refuses external browser cache for static consumers', async () => {
   const fixture = await startSelfTestFixture();
+  try { await assertManagedCacheRequired({ name: 'static', url: fixture.url, expectedText: 'A sign worth reading' }); }
   finally { await fixture.stop(); }
 });
 
@@ -194,6 +194,7 @@ test('Mode A refuses external browser cache for Python-served consumers', async 
   let server;
   try {
     server = await startPythonServer(root);
+    await assertManagedCacheRequired({ name: 'python', url: server.url, expectedText: 'python server fixture' });
   } finally {
     await server?.stop();
     rmSync(root, { recursive: true, force: true });
@@ -202,11 +203,13 @@ test('Mode A refuses external browser cache for Python-served consumers', async 
 
 test('Mode A refuses external browser cache for Node-served consumers', async () => {
   const server = await startNodeServer('<!doctype html><title>Node fixture</title><body>node server fixture</body>');
+  try { await assertManagedCacheRequired({ name: 'node', url: server.url, expectedText: 'node server fixture' }); }
   finally { await server.stop(); }
 });
 
 test('Mode A refuses consumer Playwright when SPECTRE cache is missing', async () => {
   const server = await startNodeServer('<!doctype html><title>Existing Playwright fixture</title><body>pre-existing Playwright fixture</body>');
+  try { await assertManagedCacheRequired({ name: 'existing-playwright', url: server.url, withNativePlaywright: true, expectedText: 'pre-existing Playwright fixture' }); }
   finally { await server.stop(); }
 
 });
@@ -224,6 +227,7 @@ test('managed navigation fails closed before launch without owned cache', async 
 });
 test('Mode B refuses external browser cache for managed consumer tests', async () => {
   const server = await startNodeServer('<!doctype html><title>Managed test fixture</title><body>managed QA fixture</body>');
+  try { await assertManagedCacheRequired({ name: 'managed-test', url: server.url, mode: 'B', expectedText: 'managed QA fixture' }); }
   finally { await server.stop(); }
 });
 test('click interaction cannot bypass browser-cache ownership', async () => {
