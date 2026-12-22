@@ -15,6 +15,8 @@ test('archive and global skill install expose only SPECTRE-owned active entrypoi
     const archive = join(dir, packed.filename);
     const members = execFileSync('tar', ['-tzf', archive], { encoding: 'utf8' }).trim().split('\n');
     assert.ok(members.includes('package/bin/spectre.mjs'));
+    assert.ok(members.includes('package/bin/spectre-registry.mjs'));
+    assert.ok(members.includes('package/src/service-instance-registry.mjs'));
     assert.ok(members.includes('package/skills/spectre/SKILL.md'));
     assert.ok(!members.some(member => /^package\/(?:skills\/playwright-fast\/|bin\/pw-smart\.mjs$)/.test(member)));
     assert.deepEqual(Object.keys(manifest.bin), ['spectre']);
