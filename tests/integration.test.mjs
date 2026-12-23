@@ -432,7 +432,7 @@ test('extension: uses Node runner and surfaces failed subprocesses as tool error
     let command = null;
     let messages = 0;
     extension({
-      zod: { object: () => chain, enum: () => chain, number: () => chain, string: () => chain, boolean: () => chain, array: () => chain },
+      zod: { object: () => chain, enum: () => chain, number: () => chain, string: () => chain, boolean: () => chain, array: () => chain, any: () => chain },
       registerTool: tool => tools.set(tool.name, tool),
       registerCommand: (name, value) => { assert.equal(name, 'spectre'); command = value; },
       sendMessage: message => { messages++; assert.match(message.content, /Use spectre_manage/); },

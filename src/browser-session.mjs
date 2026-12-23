@@ -314,12 +314,13 @@ export class BrowserSessionManager extends EventEmitter {
     return item.documentGeneration;
   }
 
-  async applyCandidateStyles(sessionId, candidateId, patches) {
+  async applyCandidateStyles(sessionId, candidateId, patches, { signal } = {}) {
     const item = this.#sessions.get(sessionId);
     if (!item) throw browserError('SESSION_NOT_FOUND', `session ${sessionId} was not found`);
     if (typeof candidateId !== 'string' || !candidateId || !Array.isArray(patches)) {
       throw browserError('INVALID_INPUT', 'candidateId and patches are required');
     }
+    if (signal?.aborted) throw browserError('REQUEST_ABORTED', 'candidate style application canceled');
     await this.#assertAllowed(item);
     const manifest = patches.map(patch => ({
       selector: patch.selector,
@@ -332,6 +333,7 @@ export class BrowserSessionManager extends EventEmitter {
     item.candidateManifest = manifest;
     try {
       await this.#applyCandidateManifest(item, page);
+      if (signal?.aborted) throw browserError('REQUEST_ABORTED', 'candidate style application canceled');
       await this.#assertAllowed(item);
       if (item.page !== page || item.documentGeneration !== generation) {
         throw browserError('STALE_REFERENCE', 'page changed while candidate styles were applied');

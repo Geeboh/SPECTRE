@@ -1,6 +1,6 @@
-  # SPECTRE 3.0.0-rc.3 — OMP browser QA and Live Lab
+# SPECTRE 3.0.0-rc.4 — OMP browser QA and Live Lab
 
-> RC3 is published as a Linux x86-64 GitHub prerelease, not a stable 3.0.0 release. Release-artifact qualification and scope: `docs/release-3.0.0-rc.3.md`.
+> RC4 is a Linux x86-64 prerelease candidate, not stable 3.0.0. Release notes and qualification scope: `docs/release-3.0.0-rc.4.md`.
 
 SPECTRE is an OMP plugin, local browser QA engine and Live Lab. It requires Node.js 24 or later. The current user CLI is `bin/spectre.mjs`; the QA engine is `src/spectre-qa.mjs`.
 
@@ -29,37 +29,21 @@ Mode A and managed Mode B accept up to five `--click ACCESSIBLE_NAME` steps, eac
 
 ## Live Lab dashboard first startup
 
-`spectre_lab` requires initialized dashboard authentication. If it reports missing auth, check `spectre status` first. Use `spectre dashboard` for first-start initialization only when there is no existing or ambiguous SPECTRE service. If config, data, or service ownership is present or unclear, preserve it and do not start or repair a service. First startup creates SPECTRE-owned dashboard state and may print an operator token; treat it as a secret.
+`spectre_lab` requires initialized dashboard authentication. Check `spectre status` first. Use `spectre dashboard` for first-start initialization only when no existing or ambiguous SPECTRE service exists. Preserve existing config, credentials, data and service ownership. First startup may print an operator token; keep it private.
 
+Use native `spectre_lab` `session_open` with an explicitly authorized HTTP(S) target, then `session_get` or `session_inspect` for its generated identity, state and revision. Create a workflow with that identity and baseline revision. Main-agent operations own sessions and workflows; assigned subagents refine candidates and reviewers review them. Close the owned session after workflow acceptance or cancellation.
 ## Install and update
 
-### Planned public bootstrap — not operational
+### RC4 prerelease bootstrap
 
-Stable and tag-specific bootstrap URLs and checksum sidecars below are intended examples only. They are not operational or verified until owner-authorized publication. Do not run them yet. Bootstrap targets Linux x86-64; other platforms are not qualified.
+After the `v3.0.0-rc.4` GitHub prerelease is published, run this single command. It downloads and verifies the pinned bootstrap and then runs the RC4 plugin installer:
 
 ```bash
-set -euo pipefail
-umask 077
-tmp=$(mktemp -d "${TMPDIR:-/tmp}/spectre-bootstrap.XXXXXX")
-cleanup() { rm -rf -- "$tmp"; }
-trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' HUP TERM
-
-# Choose one intended bootstrap URL after publication.
-bootstrap_url='https://github.com/Geeboh/SPECTRE/releases/latest/download/bootstrap-spectre.sh'
-bootstrap_args=(--plugin)
-# For RC4, select the tag-specific bootstrap asset; that URL pins the exact version.
-# bootstrap_url='https://github.com/Geeboh/SPECTRE/releases/download/v3.0.0-rc.4/bootstrap-spectre.sh'
-# bootstrap_args=(--plugin --channel prerelease)
-
-curl -fL --max-time 20 -o "$tmp/bootstrap-spectre.sh" "$bootstrap_url"
-curl -fL --max-time 20 -o "$tmp/bootstrap-spectre.sh.sha256" "$bootstrap_url.sha256"
-(cd "$tmp" && sha256sum -c bootstrap-spectre.sh.sha256)
-bash "$tmp/bootstrap-spectre.sh" "${bootstrap_args[@]}"
+set -euo pipefail; umask 077; d="$(mktemp -d "${TMPDIR:-/tmp}/spectre-bootstrap.XXXXXX")"; trap 'rm -rf -- "$d"' EXIT; url='https://github.com/Geeboh/SPECTRE/releases/download/v3.0.0-rc.4/bootstrap-spectre.sh'; curl -fL --max-time 20 -o "$d/bootstrap-spectre.sh" "$url"; curl -fL --max-time 20 -o "$d/bootstrap-spectre.sh.sha256" "$url.sha256"; (cd "$d" && sha256sum -c bootstrap-spectre.sh.sha256); bash "$d/bootstrap-spectre.sh" --plugin --channel prerelease
 ```
 
-The release build renders and stages the script plus SHA-256 sidecar from `package.json`'s version: create a private stage with `RELEASE_STAGE="$(mktemp -d)"`, then run `SPECTRE_RELEASE_STAGE="$RELEASE_STAGE" npm run render:bootstrap`. The tag-specific bootstrap asset downloads and verifies only its matching archive and sidecar, then safely extracts and calls the existing installer. The installer runs the packaged Node bootstrap and lifecycle transaction. Release manifests must contain release-relative artifact names and metadata only, no local paths or credentials. Bootstrap URLs and script sidecar remain unpublished and unverified. Bootstrap supports Linux x86-64 only.
+The pinned tag URL is required for RC4. GitHub's `latest` release endpoint normally selects stable releases, not prereleases. The bootstrap verifies the matching archive and sidecar before calling the existing transactional installer. Release assets and manifest contain release-relative names and metadata only; never local paths or credentials. Bootstrap supports Linux x86-64 only. The release build renders the script and sidecar with `SPECTRE_RELEASE_STAGE="$RELEASE_STAGE" npm run render:bootstrap`.
+
 
 ### Existing RC3 migration
 
@@ -69,11 +53,9 @@ For a local or offline candidate, use `spectre update --source /absolute/path/to
 
 ### Ongoing updates and removal
 
-`spectre update` checks stable releases by default. `spectre update --check` is read-only. `--channel prerelease` tracks the highest non-draft supported SemVer release and can move to a newer stable release; `--channel stable` returns to stable-only tracking. Updates never downgrade. The bootstrap script's release URL pins its exact version. Supported tags use `vMAJOR.MINOR.PATCH[-identifiers]`; build metadata is rejected. No compatible higher SPECTRE 3 release is public yet, so real newer-release acquisition remains unverified.
+`spectre update` checks stable releases by default. `spectre update --check` is read-only. Use `spectre update --channel prerelease` to track supported prereleases; updates never downgrade. Use `spectre uninstall` to remove SPECTRE-owned components while retaining user data. Purge requires separate confirmation; see `spectre uninstall --help`.
 
-Run `spectre uninstall` to remove SPECTRE-owned components and retain user data. Purge requires separate confirmation; see `spectre uninstall --help`.
-
-Only Linux x86-64 is qualified. Actual model-backed native OMP tool invocation and a published bootstrap remain unverified. This candidate is not a public release.
+Only Linux x86-64 is qualified for RC4. Provider-backed model inference is outside lifecycle qualification. RC4 remains a prerelease, not stable 3.0.0.
 
 ## Automatic adoption
 

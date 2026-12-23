@@ -81,7 +81,7 @@ export class LabCandidateManager {
     this.#groups.set(sessionId, group);
   }
 
-  async execute(command, actor) {
+  async execute(command, actor, signal) {
     const validation = validateLabCommand(command);
     if (!validation.valid) throw labError('INVALID_INPUT', validation.errors.join('; '));
     if (!actor || typeof actor.credential_id !== 'string' || !['operator', 'administrator', 'viewer'].includes(actor.role)) {
@@ -90,12 +90,14 @@ export class LabCandidateManager {
     if (command.operation === 'fork' && !['operator', 'administrator'].includes(actor.role)) {
       throw labError('PERMISSION_DENIED', 'operator role required to fork a candidate');
     }
+    if (signal?.aborted) throw labError('REQUEST_CANCELLED', 'Live Lab operation canceled');
     const sessionId = command.session_id;
-    const candidateId = command.candidate_id;
-    return this.#locked(sessionId, () => this.#executeLocked(command, actor));
+    return this.#locked(sessionId, () => {
+      if (signal?.aborted) throw labError('REQUEST_CANCELLED', 'Live Lab operation canceled');
+      return this.#executeLocked(command, actor, signal);
+    });
   }
-
-  async #fork(sessionId, candidateId, command, actor, started) {
+  async #fork(sessionId, candidateId, command, actor, started, signal) {
     return this.#locked(`group:${sessionId}`, async () => {
       const baseline = this.sessionManager.get(sessionId);
       if (!baseline.browser_backed || baseline.state !== 'ready') throw labError('BROWSER_SESSION_UNAVAILABLE', 'baseline is not a ready browser session');
@@ -140,8 +142,10 @@ export class LabCandidateManager {
           url: baselineInfo.url,
           allowedOrigins: baseline.allowed_origins,
           viewport: this.browserSessionManager.viewport(baselineBrowserId),
+          signal,
         });
         browserId = opened.session_id;
+        if (signal?.aborted) throw labError('REQUEST_CANCELLED', 'candidate fork canceled');
         this.browserSessions.set(candidate.session_id, browserId);
         candidate = this.sessionManager.transition(candidate.session_id, candidate.revision, 'ready');
         this.store?.put('session', candidate.session_id, candidate);
@@ -234,10 +238,11 @@ export class LabCandidateManager {
     });
   }
 
-  async #executeLocked(command, actor) {
+  async #executeLocked(command, actor, signal) {
     const started = performance.now();
+    if (signal?.aborted) throw labError('REQUEST_CANCELLED', 'Live Lab operation canceled');
     const { operation, session_id: sessionId, candidate_id: candidateId } = command;
-    if (operation === 'fork') return this.#fork(sessionId, candidateId, command, actor, started);
+    if (operation === 'fork') return this.#fork(sessionId, candidateId, command, actor, started, signal);
     if (operation === 'close') return this.#closeGroup(sessionId, command, actor, started);
     const session = this.sessionManager.get(sessionId);
     if (!session.browser_backed || session.state !== 'ready') throw labError('BROWSER_SESSION_UNAVAILABLE', 'session is not a ready browser session');
@@ -315,7 +320,7 @@ export class LabCandidateManager {
       next.undo = [...record.undo, clone(record.patches)].slice(-MAX_HISTORY);
       next.redo = [];
       next.patches = patches;
-      result = await this.#commitManifest(browserId, record, next, 'patch');
+      result = await this.#commitManifest(browserId, record, next, 'patch', signal);
     } else if (operation === 'undo' || operation === 'redo' || operation === 'reset') {
       let patches;
       if (operation === 'reset') patches = [];
@@ -331,7 +336,7 @@ export class LabCandidateManager {
         next.redo = [];
       }
       next.patches = patches;
-      result = await this.#commitManifest(browserId, record, next, operation);
+      result = await this.#commitManifest(browserId, record, next, operation, signal);
     } else if (operation === 'viewport') {
       await this.browserSessionManager.setViewport(browserId, command.input);
       next.viewport = { ...command.input };
@@ -407,8 +412,8 @@ export class LabCandidateManager {
     await Promise.allSettled(groups.filter(group => group.state === 'active' || group.state === 'closing').map(group => this.closeForBaseline(group.session_id)));
   }
 
-  async #commitManifest(browserId, previous, next, operation) {
-    await this.browserSessionManager.applyCandidateStyles(browserId, next.candidate_id, next.patches);
+  async #commitManifest(browserId, previous, next, operation, signal) {
+    await this.browserSessionManager.applyCandidateStyles(browserId, next.candidate_id, next.patches, { signal });
     return { candidate_revision: previous.revision + 1, action: operation, patch_count: next.patches.length };
   }
 }
