@@ -44,7 +44,7 @@
     "test": "node --test --test-concurrency=1 tests/*.test.mjs",
     "lab": "node tests/live-lab/server.mjs",
     "live-lab:test": "playwright test --config=playwright.config.mjs",
-    "render:bootstrap": "node scripts/render-bootstrap.mjs"
+    "render:bootstrap": "node scripts/render-bootstrap.mjs \"$SPECTRE_RELEASE_STAGE\""
   },
   "devDependencies": {
     "@playwright/test": "1.65.2"

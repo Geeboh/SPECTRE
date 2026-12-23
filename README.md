@@ -59,7 +59,7 @@ curl -fL --max-time 20 -o "$tmp/bootstrap-spectre.sh.sha256" "$bootstrap_url.sha
 bash "$tmp/bootstrap-spectre.sh" "${bootstrap_args[@]}"
 ```
 
-The release build renders the script tag from `package.json` with `node scripts/render-bootstrap.mjs > "$RELEASE_STAGE/bootstrap-spectre.sh"`. The tag-specific bootstrap asset downloads and verifies only that tag's archive and sidecar, then safely extracts it and calls the existing installer. The installer runs the packaged Node bootstrap and lifecycle transaction. Release manifests must contain release-relative artifact names and metadata only, with no local paths or credentials. Bootstrap URLs and the script sidecar remain unpublished and unverified. Bootstrap supports Linux x86-64 only.
+The release build renders and stages the script plus SHA-256 sidecar from `package.json`'s version: create a private stage with `RELEASE_STAGE="$(mktemp -d)"`, then run `SPECTRE_RELEASE_STAGE="$RELEASE_STAGE" npm run render:bootstrap`. The tag-specific bootstrap asset downloads and verifies only its matching archive and sidecar, then safely extracts and calls the existing installer. The installer runs the packaged Node bootstrap and lifecycle transaction. Release manifests must contain release-relative artifact names and metadata only, no local paths or credentials. Bootstrap URLs and script sidecar remain unpublished and unverified. Bootstrap supports Linux x86-64 only.
 
 ### Existing RC3 migration
 

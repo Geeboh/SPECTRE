@@ -82,7 +82,8 @@ test('release build stages a package-version bootstrap and matching checksum sid
   const packageJson = JSON.parse(readFileSync(join(packageRoot, 'package.json'), 'utf8'));
   const stage = mkdtempSync(join(tmpdir(), 'spectre-bootstrap-render-'));
   try {
-    const rendered = spawnSync(process.execPath, [join(packageRoot, 'scripts/render-bootstrap.mjs'), stage], { cwd: packageRoot, encoding: 'utf8' });
+    const renderEnv = { ...process.env, SPECTRE_RELEASE_STAGE: stage };
+    const rendered = spawnSync('npm', ['run', 'render:bootstrap'], { cwd: packageRoot, env: renderEnv, encoding: 'utf8' });
     assert.equal(rendered.status, 0, rendered.stderr);
     const scriptPath = join(stage, 'bootstrap-spectre.sh');
     const sidecarPath = `${scriptPath}.sha256`;
