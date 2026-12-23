@@ -21,6 +21,10 @@ test('update check is read-only and apply keeps a rollback backup', () => {
     mkdirSync(oldVersion);
     mkdirSync(staged);
     writeFileSync(join(oldVersion, 'version'), 'old');
+    mkdirSync(join(oldVersion, 'bin'));
+    mkdirSync(join(oldVersion, 'skills', 'playwright-fast'), { recursive: true });
+    writeFileSync(join(oldVersion, 'bin', 'pw-smart.mjs'), 'legacy wrapper');
+    writeFileSync(join(oldVersion, 'skills', 'playwright-fast', 'SKILL.md'), 'legacy skill');
     writeFileSync(join(staged, 'version'), 'new');
     symlinkSync(oldVersion, target);
     const before = readFileSync(join(oldVersion, 'version'), 'utf8');
@@ -32,6 +36,10 @@ test('update check is read-only and apply keeps a rollback backup', () => {
     assert.equal(applied.status, 0, applied.stderr);
     assert.equal(readFileSync(join(target, 'version'), 'utf8'), 'new');
     assert.equal(readFileSync(join(`${target}.backup`, 'version'), 'utf8'), 'old');
+    assert.equal(existsSync(join(target, 'bin', 'pw-smart.mjs')), false);
+    assert.equal(existsSync(join(target, 'skills', 'playwright-fast')), false);
+    assert.equal(readFileSync(join(`${target}.backup`, 'bin', 'pw-smart.mjs'), 'utf8'), 'legacy wrapper');
+    assert.equal(readFileSync(join(`${target}.backup`, 'skills', 'playwright-fast', 'SKILL.md'), 'utf8'), 'legacy skill');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -52,6 +60,45 @@ test('failed activation restores the prior plugin pointer', () => {
     assert.notEqual(failed.status, 0);
     assert.equal(readFileSync(join(target, 'version'), 'utf8'), 'old');
     assert.equal(existsSync(`${target}.backup`), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('public update rejects incompatible candidates before lifecycle state changes', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'spectre-update-contract-'));
+  const home = join(dir, 'home');
+  const source = join(dir, 'candidate');
+  mkdirSync(home);
+  mkdirSync(join(source, 'bin'), { recursive: true });
+  try {
+    const manifest = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
+    const marker = join(dir, 'incoming-code-ran');
+    writeFileSync(join(source, 'bin', 'spectre.mjs'), `#!/usr/bin/env node\nimport { writeFileSync } from 'node:fs';\nwriteFileSync(${JSON.stringify(marker)}, 'ran');\n`);
+    writeFileSync(join(source, 'package-lock.json'), readFileSync(join(root, 'package-lock.json')));
+    const env = { HOME: home, XDG_CONFIG_HOME: join(dir, 'config'), XDG_DATA_HOME: join(dir, 'data'), XDG_STATE_HOME: join(dir, 'state') };
+
+    manifest.spectre.updateContract.platform = 'linux-arm64';
+    writeFileSync(join(source, 'package.json'), JSON.stringify(manifest));
+    const platform = run(dir, ['update', '--source', source], env);
+    assert.notEqual(platform.status, 0);
+    assert.match(platform.stderr, /no compatible SPECTRE update contract/);
+
+    manifest.spectre.updateContract.platform = 'linux-x64';
+    manifest.spectre.updateContract.minimumLauncherVersion = '3.0.0-rc.5';
+    writeFileSync(join(source, 'package.json'), JSON.stringify(manifest));
+    const launcher = run(dir, ['update', '--source', source], env);
+    assert.notEqual(launcher.status, 0);
+    assert.match(launcher.stderr, /requires SPECTRE launcher 3\.0\.0-rc\.5 or later/);
+    assert.equal(existsSync(join(dir, 'state', 'spectre', 'lifecycle.json')), false);
+    manifest.spectre.updateContract.minimumLauncherVersion = '3.0.0-rc.4';
+    writeFileSync(join(source, 'package.json'), JSON.stringify(manifest));
+    const lockFile = join(source, 'package-lock.json');
+    writeFileSync(lockFile, `${readFileSync(lockFile, 'utf8')}\n`);
+    const tampered = run(dir, ['update', '--source', source], env);
+    assert.notEqual(tampered.status, 0);
+    assert.match(tampered.stderr, /candidate package lockfile digest does not match its update contract/);
+    assert.equal(existsSync(marker), false);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

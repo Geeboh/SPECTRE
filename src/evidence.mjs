@@ -22,6 +22,15 @@ function redact(value, key = '', path = '', truncated = []) {
   return value;
 }
 
+export function redactText(value, maxLength = 512) {
+  return String(value)
+    .replace(/(https?:\/\/)[^/\s:@]+:[^/@\s]+@/gi, '$1[REDACTED]@')
+    .replace(/\bBearer\s+[^\s"'`,;]+/gi, 'Bearer [REDACTED]')
+    .replace(/([?&](?:token|secret|password|authorization|cookie|api[-_]?key|access[-_]?token|session[-_]?id)=)[^&#\s]*/gi, '$1[REDACTED]')
+    .replace(/(\b(?:token|secret|password|authorization|cookie|api[-_]?key|access[-_]?token|session[-_]?id)\b\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi, '$1[REDACTED]')
+    .slice(0, maxLength);
+}
+
 function syncFile(file) {
   const descriptor = openSync(file, 'r');
   try {

@@ -1,6 +1,6 @@
 {
   "name": "omp-spectre",
-  "version": "3.0.0-rc.3",
+  "version": "3.0.0-rc.4",
   "private": true,
   "license": "MIT",
   "description": "SPECTRE browser QA and live design lab for OMP",
@@ -16,8 +16,9 @@
   "files": [
     "src",
     "bin",
-    "skills",
+    "skills/spectre",
     "docs/release-3.0.0-rc.3.md",
+    "docs/release-3.0.0-rc.4.md",
     "README.md",
     "AGENTS.snippet.md",
     "scripts/diagnose-install.mjs",
@@ -25,13 +26,26 @@
     "scripts/spectre-node-bootstrap.sh",
     "scripts/benchmark-m3.mjs"
   ],
-  "engines": {
-    "node": ">=24"
-  },
+ "engines": {
+  "node": ">=24"
+ },
+ "spectre": {
+  "updateContract": {
+   "schemaVersion": 1,
+   "minimumLauncherVersion": "3.0.0-rc.4",
+   "platform": "linux-x64",
+   "requiredNodeMajor": 24,
+   "lockfileVersion": 3,
+   "packageLockSha512": "5ce7f5854f649df3b10e9f9423e72286210059fd1efdd621d953b76ca5489408a30990497400ebb1e9ed9e799231436837d3dca20f841a3daa2d13015560a47f",
+   "provenance": "npm-pack-sha512",
+   "entrypoint": "bin/spectre.mjs"
+  }
+ },
   "scripts": {
     "test": "node --test --test-concurrency=1 tests/*.test.mjs",
     "lab": "node tests/live-lab/server.mjs",
-    "live-lab:test": "playwright test --config=playwright.config.mjs"
+    "live-lab:test": "playwright test --config=playwright.config.mjs",
+    "render:bootstrap": "node scripts/render-bootstrap.mjs \"$SPECTRE_RELEASE_STAGE\""
   },
   "devDependencies": {
     "@playwright/test": "1.65.2"

@@ -18,6 +18,9 @@ The documented removal action must remove only SPECTRE-owned components and reta
 
 Record evidence for every advertised target. Do not mark a gate complete without testing the release artifact.
 
+- [ ] Every candidate: verify stable/prerelease SemVer selection, draft exclusion, channel persistence, no downgrade, prior-launcher update, changed-provisioning handoff, read-only check, lock tamper rejection, rollback/data retention, and no-Node/npm/OMP bootstrap. Publish bootstrap URL only after owner authorization.
+- [ ] Release build: create a private stage with `RELEASE_STAGE="$(mktemp -d)"`, then run `SPECTRE_RELEASE_STAGE="$RELEASE_STAGE" npm run render:bootstrap`. Verify the baked tag, matching archive and sidecar, and bootstrap-script checksum; keep absolute local paths and credentials out of release manifests.
+- [ ] Before public bootstrap use, publish and verify complete script/checksum assets; test clean install without Node/npm/OMP and both OMP/standalone selection on the released artifact.
 - [x] Linux x86-64 RC2 candidate: clean install and first real Chromium use.
 - [x] Linux x86-64 RC2 candidate: repeat install without duplicate SPECTRE registration.
 - [x] Linux x86-64 RC2 candidate: migrate from v2.0.3 and read back settings and history.

@@ -1,12 +1,15 @@
 import { randomUUID } from 'node:crypto';
 import { fork } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { dirname } from 'node:path';
+import { managedBrowserCachePath } from './browser-cache.mjs';
 
 const IPC_VERSION = 1;
 const MAX_MESSAGE_BYTES = 4096;
 const START_TIMEOUT_MS = 30_000;
 const CLOSE_TIMEOUT_MS = 5000;
 const GUARDIAN_PATH = fileURLToPath(new URL('./browser-guardian.mjs', import.meta.url));
+const PACKAGE_ROOT = dirname(dirname(GUARDIAN_PATH));
 const BROWSERS = new Set(['chromium', 'firefox', 'webkit']);
 
 function validMessage(message, generation) {
@@ -83,7 +86,9 @@ export class BrowserSupervisor {
     const runId = randomUUID();
     const stdio = ['ignore', 'ignore', 'inherit', 'ipc'];
     if (this.#diagnosticFd !== null) stdio.push(this.#diagnosticFd);
-    const guardian = fork(GUARDIAN_PATH, [], { execArgv: [], stdio, serialization: 'json' });
+    const browserCachePath = managedBrowserCachePath(PACKAGE_ROOT);
+    const guardianEnv = browserCachePath ? { ...process.env, PLAYWRIGHT_BROWSERS_PATH: browserCachePath } : process.env;
+    const guardian = fork(GUARDIAN_PATH, [], { env: guardianEnv, execArgv: [], stdio, serialization: 'json' });
     const record = { session_id: sessionId, generation, state: 'starting', guardian, guardian_diagnostics: [], cleanup_diagnostic: null, endpoint: null, browser_exit_status: null, guardian_exit_status: null, closePromise: null, readyPromise: null, exitPromise: null };
     this.#records.set(key, record);
     record.exitPromise = new Promise(resolve => guardian.once('exit', (code, signal) => resolve({ code, signal })));

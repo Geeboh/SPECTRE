@@ -1,13 +1,14 @@
 import http from 'node:http';
 import https from 'node:https';
-import { chmod, lstat, mkdir, unlink } from 'node:fs/promises';
-import { randomBytes } from 'node:crypto';
+import { createConnection } from 'node:net';
+import { chmod, link, lstat, mkdir, realpath, unlink } from 'node:fs/promises';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { dirname, isAbsolute } from 'node:path';
 import { networkInterfaces } from 'node:os';
-import { credentialForDashboardHash, credentialForDashboardToken, isAllowedDashboardHost, isPrivateIpv4, validateDashboardCredentials } from './dashboard-auth.mjs';
+import { DEFAULT_DASHBOARD_PORT, credentialForDashboardHash, credentialForDashboardToken, isAllowedDashboardHost, isPrivateIpv4, validateDashboardCredentials } from './dashboard-auth.mjs';
 import { DASHBOARD_HTML } from './dashboard-ui.mjs';
 
 const MAX_LAB_BODY_BYTES = 64 * 1024;
-const DEFAULT_PORT = 4173;
 
 export function discoverLanHost() {
   for (const entries of Object.values(networkInterfaces())) {
@@ -55,6 +56,7 @@ function workflowErrorStatus(error) {
   if (error.code === 'BODY_TOO_LARGE' || error.code === 'RESPONSE_TOO_LARGE') return error.code === 'BODY_TOO_LARGE' ? 413 : 502;
   if (error.code === 'PERMISSION_DENIED') return 403;
   if (error.code === 'INVALID_INPUT') return 400;
+  if (['REQUEST_ABORTED', 'REQUEST_CANCELLED'].includes(error.code)) return 409;
   if (['WORKFLOW_NOT_FOUND', 'CANDIDATE_NOT_FOUND', 'SESSION_NOT_FOUND'].includes(error.code)) return 404;
   if (['BROWSER_SESSION_UNAVAILABLE', 'STALE_WORKFLOW_REVISION', 'STALE_PROMOTION_REVISION', 'STALE_CANDIDATE_REVISION', 'IDEMPOTENCY_KEY_CONFLICT', 'WORKSPACE_DRIFT', 'WORKFLOW_NOT_ACCEPTED', 'WORKFLOW_CONFLICT', 'WORKFLOW_EXISTS', 'WORKFLOW_TERMINAL', 'INVALID_WORKFLOW_TRANSITION', 'CANDIDATE_CONFLICT', 'CANDIDATE_LIMIT', 'CANDIDATE_EXISTS', 'CANDIDATES_REQUIRED', 'REVIEWER_NOT_INDEPENDENT', 'REVIEWER_ALREADY_ASSIGNED', 'INVALID_CANDIDATE', 'REPAIR_LIMIT', 'REVIEWER_GATE_REQUIRED', 'CANDIDATE_SELECTION_MISMATCH', 'STALE_SESSION_REVISION'].includes(error.code)) return 409;
   return 500;
@@ -88,9 +90,119 @@ function labErrorStatus(error) {
   return 500;
 }
 
+function nativeLabContext(req, credentials) {
+  const hash = req.headers['x-spectre-dashboard-hash'];
+  const credential = credentialForDashboardHash(credentials, hash);
+  if (!credential || credential.role !== 'operator') {
+    return { error: { status: 401, code: 'AUTH_REQUIRED', message: 'operator credential required' } };
+  }
+  const agentId = req.headers['x-spectre-agent-id'];
+  const agentKind = req.headers['x-spectre-agent-kind'];
+  if (typeof agentId !== 'string' || agentId.length > 128 || !agentId.trim() ||
+      /[\u0000-\u001f\u007f]/.test(agentId) || !['main', 'sub'].includes(agentKind)) {
+    return { error: { status: 400, code: 'INVALID_AGENT', message: 'valid trusted agent headers required' } };
+  }
+  return {
+    hash,
+    credential,
+    actor: { credential_id: credential.credential_id, role: credential.role, agent_id: agentId, agent_kind: agentKind },
+  };
+}
+
+function requiredFields(command, fields, action) {
+  const missing = fields.filter(field => command[field] === undefined ||
+    (typeof command[field] === 'string' && !command[field].trim()));
+  if (missing.length) throw Object.assign(new Error(`${action} requires ${missing.join(', ')}`), { code: 'INVALID_INPUT' });
+}
+
+function nativeLabErrorStatus(error) {
+  if (error.code === 'BODY_TOO_LARGE') return 413;
+  if (['PERMISSION_DENIED', 'UNTRUSTED_ORIGIN'].includes(error.code)) return 403;
+  if (['SESSION_NOT_FOUND', 'CANDIDATE_NOT_FOUND', 'WORKFLOW_NOT_FOUND'].includes(error.code)) return 404;
+  if (error.code === 'INVALID_INPUT') return 400;
+  if ([
+    'REQUEST_ABORTED', 'REQUEST_CANCELLED', 'STALE_SESSION_REVISION', 'STALE_CANDIDATE_REVISION',
+    'STALE_DOCUMENT_GENERATION', 'IDEMPOTENCY_KEY_CONFLICT', 'BROWSER_SESSION_UNAVAILABLE',
+    'CANDIDATE_CONFLICT', 'CANDIDATE_LIMIT', 'CANDIDATE_EXISTS', 'CANDIDATES_REQUIRED',
+    'INVALID_WORKFLOW_TRANSITION', 'WORKFLOW_TERMINAL', 'NO_HISTORY', 'PINNED_VIEWPORT',
+  ].includes(error.code)) return 409;
+  if (['BROWSER_DISCONNECTED', 'BROWSER_ACTION_FAILED', 'RESPONSE_TOO_LARGE'].includes(error.code)) return 502;
+  return 500;
+}
+
+const workflowRequiredFields = {
+  create: ['mode', 'session_id', 'baseline_revision'],
+  add_candidate: ['workflow_id', 'expected_revision', 'candidate_id'],
+  start_candidate_work: ['workflow_id', 'expected_revision'],
+  complete_candidate: ['workflow_id', 'expected_revision', 'candidate_id', 'evidence'],
+  assign_reviewer: ['workflow_id', 'expected_revision'],
+  review: ['workflow_id', 'expected_revision', 'decision', 'evidence'],
+  accept: ['workflow_id', 'expected_revision', 'selected_candidate_id'],
+  cancel: ['workflow_id', 'expected_revision'],
+  get: ['workflow_id'],
+};
 function closeServer(server) {
   if (!server.listening) return Promise.resolve();
   return new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+}
+export async function quarantineStalePromotionSocket({ directory, socketPath }) {
+  if (typeof process.getuid !== 'function' || typeof directory !== 'string' || typeof socketPath !== 'string' ||
+      !isAbsolute(directory) || !isAbsolute(socketPath) || dirname(socketPath) !== directory) {
+    throw new Error('promotion socket path cannot be verified; refusing cleanup');
+  }
+  const directoryInfo = await lstat(directory);
+  if (!directoryInfo.isDirectory() || directoryInfo.isSymbolicLink() || await realpath(directory) !== directory || directoryInfo.uid !== process.getuid() || (directoryInfo.mode & 0o077)) throw new Error('promotion runtime directory must be an owner-only directory owned by this user');
+  let socketInfo;
+  try { socketInfo = await lstat(socketPath); } catch (error) {
+    if (error.code === 'ENOENT') return { status: 'not_present' };
+    throw error;
+  }
+  if (!socketInfo.isSocket() || socketInfo.uid !== process.getuid() || (socketInfo.mode & 0o077)) {
+    throw new Error('promotion socket path is occupied by an unsafe resource');
+  }
+  const active = await new Promise((resolve, reject) => {
+    const client = createConnection(socketPath);
+    let settled = false;
+    const finish = (error, connected) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      client.destroy();
+      if (error) reject(error);
+      else resolve(connected);
+    };
+    const timer = setTimeout(() => finish(new Error('promotion socket liveness could not be verified; refusing cleanup')), 1000);
+    client.once('connect', () => finish(null, true));
+    client.once('error', error => {
+      if (error.code === 'ECONNREFUSED' || error.code === 'ENOENT') finish(null, false);
+      else finish(error);
+    });
+  });
+  if (active) throw new Error('promotion socket path is already active');
+  const quarantinePath = `${socketPath}.stale-${randomBytes(8).toString('hex')}`;
+  await link(socketPath, quarantinePath);
+  const quarantineInfo = await lstat(quarantinePath);
+  if (!quarantineInfo.isSocket() || quarantineInfo.uid !== process.getuid() ||
+      quarantineInfo.dev !== socketInfo.dev || quarantineInfo.ino !== socketInfo.ino) {
+    throw new Error('promotion socket quarantine could not be verified; refusing removal');
+  }
+  let current;
+  try { current = await lstat(socketPath); } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
+  if (current && (!current.isSocket() || current.uid !== process.getuid() ||
+      current.dev !== socketInfo.dev || current.ino !== socketInfo.ino)) {
+    throw new Error('promotion socket changed during quarantine; refusing removal');
+  }
+  if (current) await unlink(socketPath);
+  return {
+    status: 'quarantined',
+    quarantine_path: quarantinePath,
+    device: String(quarantineInfo.dev),
+    inode: String(quarantineInfo.ino),
+    uid: quarantineInfo.uid,
+    mode: (quarantineInfo.mode & 0o777).toString(8),
+  };
 }
 
 async function startPromotionIpc({ directory, socketPath, credentials, liveLab }) {
@@ -111,12 +223,7 @@ async function startPromotionIpc({ directory, socketPath, credentials, liveLab }
   if (!directoryInfo.isDirectory() || directoryInfo.isSymbolicLink() || directoryInfo.uid !== process.getuid() || (directoryInfo.mode & 0o077)) {
     throw new Error('promotion runtime directory must be an owner-only directory owned by this user');
   }
-  try {
-    await lstat(socketPath);
-    throw new Error('promotion socket path is already occupied');
-  } catch (error) {
-    if (error.code !== 'ENOENT') throw error;
-  }
+  await quarantineStalePromotionSocket({ directory, socketPath });
   const server = http.createServer((req, res) => {
     const reply = (status, payload) => {
       const body = JSON.stringify(payload);
@@ -239,7 +346,7 @@ function validateDashboardTls(tls) {
   }
 }
 
-export async function startDashboard({ host = '127.0.0.1', port = DEFAULT_PORT, credentials, overview, sessionManager, jobManager, store, sessions, runs, evidence, settings = {}, onSettingsChange, livePreview, liveLab, lifecycle, tls, promotionRuntimePaths } = {}) {
+export async function startDashboard({ host = '127.0.0.1', port = DEFAULT_DASHBOARD_PORT, credentials, overview, sessionManager, jobManager, store, sessions, runs, evidence, settings = {}, onSettingsChange, livePreview, liveLab, lifecycle, tls, promotionRuntimePaths } = {}) {
   if (!isAllowedDashboardHost(host)) throw new Error('dashboard host must be loopback or a private IPv4 interface');
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('dashboard port must be an integer from 0 to 65535');
   validateDashboardCredentials(credentials);
@@ -254,6 +361,8 @@ export async function startDashboard({ host = '127.0.0.1', port = DEFAULT_PORT, 
   const uiNonce = randomBytes(18).toString('base64');
   const events = [];
   const clients = new Set();
+  const activeNativeRequests = new Set();
+  let stopping = false;
   let nextEventId = 1;
   const publishEvent = ({ type, summary }) => {
     const event = { id: String(nextEventId++), type: String(type).slice(0, 64), summary: String(summary).slice(0, 4096) };
@@ -303,6 +412,12 @@ export async function startDashboard({ host = '127.0.0.1', port = DEFAULT_PORT, 
         if (Object.keys(command).some(key => !['action', ...workflowFields[command.action]].includes(key))) {
           throw Object.assign(new Error('unsupported workflow command field'), { code: 'INVALID_INPUT' });
         }
+        requiredFields(command, workflowRequiredFields[command.action], `workflow ${command.action}`);
+        if (command.action === 'review') {
+          if (command.decision === 'approve') requiredFields(command, ['selected_candidate_id'], 'review approve');
+          else if (command.decision === 'request_changes') requiredFields(command, ['candidate_ids'], 'review request_changes');
+          else throw Object.assign(new Error('review decision must be approve or request_changes'), { code: 'INVALID_INPUT' });
+        }
         const requiredRole = workflowRoles[command.action];
         if (requiredRole !== 'any' && requiredRole !== agentKind) {
           throw Object.assign(new Error(`${requiredRole} agent required for workflow action`), { code: 'PERMISSION_DENIED' });
@@ -320,6 +435,114 @@ export async function startDashboard({ host = '127.0.0.1', port = DEFAULT_PORT, 
         if (controller.signal.aborted || res.destroyed || res.writableEnded) return;
         const message = String(error.message).replaceAll(hash, '[redacted]').replace(/sha256:[0-9a-f]{64}/g, '[redacted]').slice(0, 256);
         json(res, workflowErrorStatus(error), { schema_version: '1.0', error: { code: error.code ?? 'INTERNAL_ERROR', message }, truncated: false });
+      });
+      return;
+    }
+    if (pathname === '/v1/lab/native') {
+      if (stopping) return json(res, 503, { schema_version: '1.0', error: { code: 'DASHBOARD_STOPPING', message: 'dashboard is stopping' }, truncated: false });
+      if (req.method !== 'POST') {
+        res.setHeader('allow', 'POST');
+        return json(res, 405, { schema_version: '1.0', error: { code: 'METHOD_NOT_ALLOWED', message: 'native Live Lab bridge accepts POST' }, truncated: false });
+      }
+      if (!['127.0.0.1', '::1'].includes(host) || !isLoopbackAddress(req.socket.remoteAddress)) {
+        return json(res, 403, { schema_version: '1.0', error: { code: 'LOOPBACK_REQUIRED', message: 'native Live Lab bridge requires a loopback dashboard' }, truncated: false });
+      }
+      const context = nativeLabContext(req, credentials);
+      if (context.error) return json(res, context.error.status, { schema_version: '1.0', error: { code: context.error.code, message: context.error.message }, truncated: false });
+      if (!liveLab?.sessions || typeof liveLab.sessions.open !== 'function' ||
+          typeof liveLab.executeForWorkflow !== 'function' || typeof liveLab.previewCandidate !== 'function') {
+        return json(res, 503, { schema_version: '1.0', error: { code: 'LIVE_LAB_UNAVAILABLE', message: 'native Live Lab operations are unavailable' }, truncated: false });
+      }
+      const controller = new AbortController();
+      const cancel = () => controller.abort();
+      let finishNativeRequest;
+      const nativeRequest = { controller, response: res, done: new Promise(resolve => { finishNativeRequest = resolve; }) };
+      activeNativeRequests.add(nativeRequest);
+      req.once('aborted', cancel);
+      res.once('close', cancel);
+      req.socket.once('close', cancel);
+      void readJsonBody(req).then(command => {
+        if (!command || typeof command !== 'object' || Array.isArray(command) || typeof command.type !== 'string') {
+          throw Object.assign(new Error('native Live Lab command type is required'), { code: 'INVALID_INPUT' });
+        }
+        const fields = {
+          session_open: ['project_id', 'target_url'],
+          session_get: ['session_id'],
+          session_inspect: ['session_id', 'expected_revision', 'source'],
+          session_close: ['session_id', 'expected_revision'],
+          candidate_action: ['workflow_id', 'operation', 'session_revision', 'candidate_revision', 'document_generation'],
+          candidate_preview: ['workflow_id', 'candidate_id'],
+        }[command.type];
+        if (!fields) throw Object.assign(new Error('native Live Lab command type is unsupported'), { code: 'INVALID_INPUT' });
+        const allowed = new Set(['type', ...fields, ...(command.type === 'session_inspect' ? ['selector'] : []),
+          ...(command.type === 'candidate_action' ? ['candidate_id', 'idempotency_key', 'input'] : [])]);
+        if (Object.keys(command).some(key => !allowed.has(key))) {
+          throw Object.assign(new Error('native Live Lab command contains unsupported fields'), { code: 'INVALID_INPUT' });
+        }
+        requiredFields(command, fields.filter(field => !['session_revision', 'candidate_revision', 'document_generation'].includes(field)), command.type);
+        if (command.type.startsWith('session_') && context.actor.agent_kind !== 'main') {
+          throw Object.assign(new Error('managed session operations require the main agent'), { code: 'PERMISSION_DENIED' });
+        }
+        if (command.type === 'session_open') {
+          return liveLab.sessions.open({ projectId: command.project_id, targetUrl: command.target_url }, context.actor, controller.signal);
+        }
+        if (command.type === 'session_get') return liveLab.sessions.get(command.session_id, context.actor);
+        if (command.type === 'session_inspect') {
+          if (!Number.isSafeInteger(command.expected_revision) || command.expected_revision < 0) {
+            throw Object.assign(new Error('session_inspect requires a nonnegative expected_revision'), { code: 'INVALID_INPUT' });
+          }
+          if (command.type === 'session_inspect' && command.source === 'css') requiredFields(command, ['selector'], command.type);
+          return liveLab.sessions.inspect(command.session_id, command.expected_revision, command.source, command.selector, context.actor, controller.signal);
+        }
+        if (command.type === 'session_close') {
+          if (!Number.isSafeInteger(command.expected_revision) || command.expected_revision < 0) {
+            throw Object.assign(new Error('session_close requires a nonnegative expected_revision'), { code: 'INVALID_INPUT' });
+          }
+          return liveLab.sessions.close(command.session_id, command.expected_revision, context.actor);
+        }
+        if (command.type === 'candidate_preview') {
+          return liveLab.previewCandidate(command.workflow_id, command.candidate_id, context.actor, controller.signal);
+        }
+        if (!Number.isSafeInteger(command.session_revision) || command.session_revision < 0 ||
+            !Number.isSafeInteger(command.candidate_revision) || command.candidate_revision < 0 ||
+            !Number.isSafeInteger(command.document_generation) || command.document_generation < 0) {
+          throw Object.assign(new Error('candidate_action requires nonnegative session_revision, candidate_revision and document_generation'), { code: 'INVALID_INPUT' });
+        }
+        requiredFields(command, ['candidate_id'], 'candidate_action');
+        if (['fork', 'patch', 'undo', 'redo', 'reset'].includes(command.operation) &&
+            (typeof command.idempotency_key !== 'string' || !command.idempotency_key.trim())) {
+          throw Object.assign(new Error(`${command.operation} requires idempotency_key`), { code: 'INVALID_INPUT' });
+        }
+        const labCommand = {
+          schema_version: '1.0',
+          request_id: randomUUID(),
+          operation: command.operation,
+          ...(command.candidate_id !== undefined ? { candidate_id: command.candidate_id } : {}),
+          expected: {
+            session_revision: command.session_revision,
+            candidate_revision: command.candidate_revision,
+            document_generation: command.document_generation,
+          },
+          ...(command.idempotency_key !== undefined ? { idempotency_key: command.idempotency_key } : {}),
+          input: command.input ?? {},
+        };
+        return liveLab.executeForWorkflow(command.workflow_id, labCommand, context.actor, controller.signal);
+      }).then(result => {
+        if (controller.signal.aborted || res.destroyed || res.writableEnded) return;
+        const payload = JSON.stringify(result);
+        if (Buffer.byteLength(payload) > MAX_LAB_BODY_BYTES) return json(res, 502, { schema_version: '1.0', error: { code: 'RESPONSE_TOO_LARGE', message: 'native Live Lab response exceeds 64 KiB' }, truncated: false });
+        res.writeHead(200, { 'cache-control': 'no-store', 'content-type': 'application/json; charset=utf-8', 'content-length': Buffer.byteLength(payload) });
+        res.end(payload);
+      }).catch(error => {
+        if (controller.signal.aborted || res.destroyed || res.writableEnded) return;
+        const message = String(error.message).replaceAll(context.hash, '[redacted]').replace(/sha256:[0-9a-f]{64}/g, '[redacted]').slice(0, 256);
+        json(res, nativeLabErrorStatus(error), { schema_version: '1.0', error: { code: error.code ?? 'INTERNAL_ERROR', message }, truncated: false });
+      }).finally(() => {
+        req.off('aborted', cancel);
+        res.off('close', cancel);
+        req.socket.off('close', cancel);
+        activeNativeRequests.delete(nativeRequest);
+        finishNativeRequest();
       });
       return;
     }
@@ -541,8 +764,15 @@ export async function startDashboard({ host = '127.0.0.1', port = DEFAULT_PORT, 
   const address = server.address();
   const boundPort = typeof address === 'object' && address ? address.port : port;
   const stop = async () => {
-    for (const client of clients) client.end();
-    clients.clear();
+    stopping = true;
+    const pending = [...activeNativeRequests];
+    for (const request of pending) {
+      request.controller.abort();
+      if (!request.response.destroyed && !request.response.writableEnded) {
+        json(request.response, 409, { schema_version: '1.0', error: { code: 'REQUEST_ABORTED', message: 'dashboard shutdown canceled the native Live Lab request' }, truncated: false });
+      }
+    }
+    await Promise.allSettled(pending.map(request => request.done));
     try {
       await closeServer(server);
     } finally {

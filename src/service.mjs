@@ -13,7 +13,7 @@ import { SessionManager } from './session-manager.mjs';
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', '::1']);
 const MAX_URL_LENGTH = 2048;
 const MAX_RESPONSE_BYTES = 64 * 1024;
-export const SERVICE_VERSION = '3.0.0-rc.3';
+export const SERVICE_VERSION = '3.0.0-rc.4';
 const VALID_RUN_PROFILES = new Set(['quick', 'smoke', 'affected', 'failed', 'matrix', 'full']);
 const VALID_RUN_ENGINES = new Set(['chromium', 'firefox', 'webkit', 'all']);
 // shortcut: Replay stays process-local; persist a bounded ledger only if cross-restart replay is required.
@@ -98,18 +98,12 @@ function publicBrowserError(error) {
   return error;
 }
 
-async function runBrowserOpen(res, body, service, controller) {
-  const abortOpen = () => {
-    if (!res.writableEnded) controller.abort();
-  };
-  res.once('close', abortOpen);
-  if (res.destroyed) controller.abort();
-
+async function runBrowserOpen(body, service, signal) {
+  if (service.stopping || signal?.aborted) throw serviceError('REQUEST_ABORTED', 'browser session opening was canceled');
+  const url = browserOpenUrl(body.browser_open);
   let session;
   let browserSessionId;
   try {
-    if (service.stopping || controller.signal.aborted) throw serviceError('REQUEST_ABORTED', 'browser session opening was canceled');
-    const url = browserOpenUrl(body.browser_open);
     session = service.sessionManager.create({
       projectId: body.project_id,
       owner: body.owner,
@@ -122,30 +116,24 @@ async function runBrowserOpen(res, body, service, controller) {
     service.store?.put('session', session.session_id, session);
     session = service.sessionManager.transition(session.session_id, session.revision, 'starting');
     service.store?.put('session', session.session_id, session);
-
     const browserSession = await service.browserSessionManager.open({
       engine: session.browser_engine,
       url,
       allowedOrigins: session.allowed_origins,
-      signal: controller.signal,
+      signal,
     });
     browserSessionId = browserSession.session_id;
     service.browserSessions.set(session.session_id, browserSessionId);
-    if (controller.signal.aborted || service.stopping || res.destroyed) {
-      throw serviceError('REQUEST_ABORTED', 'browser session opening was canceled');
-    }
+    if (signal?.aborted || service.stopping) throw serviceError('REQUEST_ABORTED', 'browser session opening was canceled');
     const current = service.sessionManager.get(session.session_id);
     if (current.state !== 'starting') throw serviceError('BROWSER_DISCONNECTED', 'browser session became unavailable during startup');
     const ready = service.sessionManager.transition(session.session_id, current.revision, 'ready');
-    const payload = { schema_version: '1.0', session: ready, truncated: false };
-    const responseBody = JSON.stringify(payload);
-    if (Buffer.byteLength(responseBody) > MAX_RESPONSE_BYTES) {
+    if (Buffer.byteLength(JSON.stringify({ schema_version: '1.0', session: ready, truncated: false })) > MAX_RESPONSE_BYTES) {
       throw serviceError('RESPONSE_TOO_LARGE', 'browser response exceeds the service limit');
     }
     service.store?.put('session', ready.session_id, ready);
     service.emitEvent('session.state', `Session ${ready.session_id} ready`);
-    writeJsonBody(res, 201, responseBody);
-    return true;
+    return ready;
   } catch (error) {
     if (browserSessionId) {
       try {
@@ -163,35 +151,50 @@ async function runBrowserOpen(res, body, service, controller) {
       } catch {}
     }
     throw error;
-  } finally {
-    res.off('close', abortOpen);
   }
 }
 
-async function openBrowserSession(res, body, service) {
+async function openManagedBrowserSession(body, service, signal) {
   if (service.stopping) throw serviceError('REQUEST_ABORTED', 'service is stopping');
   const controller = new AbortController();
+  const abort = () => controller.abort(signal?.reason);
+  signal?.addEventListener('abort', abort, { once: true });
+  if (signal?.aborted) abort();
   service.activeBrowserOpens.add(controller);
-  const operation = runBrowserOpen(res, body, service, controller);
+  const operation = runBrowserOpen(body, service, controller.signal);
   service.pendingBrowserOpens.add(operation);
   try {
     return await operation;
   } finally {
     service.pendingBrowserOpens.delete(operation);
     service.activeBrowserOpens.delete(controller);
+    signal?.removeEventListener('abort', abort);
   }
 }
 
-
-async function closeBrowserSession(req, res, sessionId, service) {
-  const body = await readJson(req);
-  const current = service.sessionManager.get(sessionId);
-  if (!Number.isInteger(body.revision)) throw serviceError('INVALID_INPUT', 'revision must be an integer');
-  if (body.revision !== current.revision) {
-    throw serviceError('STALE_SESSION_REVISION', `session ${sessionId} revision is ${current.revision}`);
+async function openBrowserSession(req, res, body, service) {
+  const controller = new AbortController();
+  const cancel = () => controller.abort();
+  req.once('aborted', cancel);
+  res.once('close', cancel);
+  req.socket.once('close', cancel);
+  try {
+    const session = await openManagedBrowserSession(body, service, controller.signal);
+    if (controller.signal.aborted || res.destroyed) return;
+    return boundedJson(res, 201, { schema_version: '1.0', session, truncated: false });
+  } finally {
+    req.off('aborted', cancel);
+    res.off('close', cancel);
+    req.socket.off('close', cancel);
   }
+}
+
+async function closeManagedBrowserSession(sessionId, revision, service) {
+  const current = service.sessionManager.get(sessionId);
+  if (!Number.isSafeInteger(revision) || revision < 0) throw serviceError('INVALID_INPUT', 'revision must be a nonnegative safe integer');
+  if (revision !== current.revision) throw serviceError('STALE_SESSION_REVISION', `session ${sessionId} revision is ${current.revision}`);
   if (!current.browser_backed) throw serviceError('BROWSER_SESSION_UNAVAILABLE', 'session is not browser-backed');
-  if (current.state === 'closed') return boundedJson(res, 200, { schema_version: '1.0', session: current, truncated: false });
+  if (current.state === 'closed') return current;
   if (!['ready', 'failed'].includes(current.state)) throw serviceError('SESSION_CLOSED', 'browser session is not ready to close');
 
   service.clearCandidatePreviewSession(sessionId);
@@ -234,7 +237,13 @@ async function closeBrowserSession(req, res, sessionId, service) {
   latest = service.sessionManager.transition(sessionId, latest.revision, 'closed');
   service.store?.put('session', sessionId, latest);
   service.emitEvent('session.state', `Session ${sessionId} closed`);
-  return boundedJson(res, 200, { schema_version: '1.0', session: latest, truncated: false });
+  return latest;
+}
+
+async function closeBrowserSession(req, res, sessionId, service) {
+  const body = await readJson(req);
+  const session = await closeManagedBrowserSession(sessionId, body.revision, service);
+  return boundedJson(res, 200, { schema_version: '1.0', session, truncated: false });
 }
 
 async function discoverBrowserControls(req, res, publicSessionId, service) {
@@ -549,7 +558,7 @@ async function handleRequest(req, res, service) {
     if (req.method === 'POST') {
       if (!operatorTokenMatches(req, service.operatorToken)) return json(res, 401, errorBody('AUTH_REQUIRED', 'operator authorization required'));
       const body = await readJson(req);
-      if (Object.hasOwn(body, 'browser_open')) return openBrowserSession(res, body, service);
+      if (Object.hasOwn(body, 'browser_open')) return openBrowserSession(req, res, body, service);
       const session = sessionManager.create({
         projectId: body.project_id,
         owner: body.owner,
@@ -759,7 +768,11 @@ export async function startService({ host = '127.0.0.1', port, capabilities, ses
     if (actor.role !== 'administrator' && workflow.integrator_id !== actor.credential_id) {
       throw serviceError('PERMISSION_DENIED', 'workflow belongs to another dashboard credential');
     }
-    if (checkBaseline && sessionManager.get(workflow.session_id).revision !== workflow.baseline_revision) {
+    const baseline = sessionManager.get(workflow.session_id);
+    if (actor.agent_kind === 'main' && typeof actor.agent_id === 'string' && baseline.owner !== actor.agent_id) {
+      throw serviceError('PERMISSION_DENIED', 'workflow belongs to another main agent');
+    }
+    if (checkBaseline && baseline.revision !== workflow.baseline_revision) {
       throw serviceError('STALE_SESSION_REVISION', 'workflow baseline session changed');
     }
     return workflow;
@@ -783,9 +796,15 @@ export async function startService({ host = '127.0.0.1', port, capabilities, ses
       if (!actor || typeof actor.credential_id !== 'string' || !['operator', 'administrator'].includes(actor.role)) {
         throw serviceError('PERMISSION_DENIED', 'operator role required for workflow coordination');
       }
+      if (!['small', 'complex'].includes(mode)) throw serviceError('INVALID_INPUT', 'mode must be small or complex');
+      if (typeof session_id !== 'string' || !session_id.trim()) throw serviceError('INVALID_INPUT', 'session_id is required');
+      if (!Number.isSafeInteger(baseline_revision) || baseline_revision < 0) {
+        throw serviceError('INVALID_INPUT', 'baseline_revision must be a nonnegative safe integer');
+      }
       const baseline = sessionManager.get(session_id);
       if (!baseline.browser_backed || baseline.state !== 'ready') throw serviceError('BROWSER_SESSION_UNAVAILABLE', 'workflow baseline must be a ready managed browser session');
       if (baseline.revision !== baseline_revision) throw serviceError('STALE_SESSION_REVISION', 'workflow baseline session changed');
+      if (typeof actor.agent_id === 'string' && baseline.owner !== actor.agent_id) throw serviceError('PERMISSION_DENIED', 'workflow baseline belongs to another agent');
       return service.labOrchestrator.createWorkflow({
         workflowId: workflow_id, mode, integratorId: actor.credential_id,
         sessionId: session_id, baselineRevision: baseline.revision,
@@ -969,11 +988,160 @@ export async function startService({ host = '127.0.0.1', port, capabilities, ses
   
   service.liveLab = Object.freeze({
     workflow: workflowApi,
-    promotion: promotionApi,
-    execute: async (command, principal) => {
-      if (command.operation === 'close') service.clearCandidatePreviewSession(command.session_id);
-      return service.labCandidates.execute(command, principal);
+  sessions: Object.freeze({
+    async open({ projectId, targetUrl }, actor, signal) {
+      if (!actor || actor.role !== 'operator' || actor.agent_kind !== 'main' ||
+          typeof actor.agent_id !== 'string' || !actor.agent_id.trim()) {
+        throw serviceError('PERMISSION_DENIED', 'main-agent operator identity required to open a session');
+      }
+      if (typeof projectId !== 'string' || !projectId.trim() || !isAbsolute(projectId)) {
+        throw serviceError('INVALID_INPUT', 'project_id must be an absolute path from the OMP session');
+      }
+      if (typeof targetUrl !== 'string' || targetUrl.length > 2048) throw serviceError('INVALID_INPUT', 'target_url must be an HTTP(S) URL');
+      let target;
+      try {
+        target = new URL(targetUrl);
+      } catch {
+        throw serviceError('INVALID_INPUT', 'target_url must be an HTTP(S) URL');
+      }
+      if (!['http:', 'https:'].includes(target.protocol) || target.username || target.password) {
+        throw serviceError('INVALID_INPUT', 'target_url must be an HTTP(S) URL without embedded credentials');
+      }
+      const session = await openManagedBrowserSession({
+        project_id: projectId,
+        owner: actor.agent_id,
+        allowed_origins: [target.origin],
+        browser_engine: 'chromium',
+        browser_open: { url: target.href },
+      }, service, signal);
+      return service.liveLab.sessions.get(session.session_id, actor);
     },
+    async get(sessionId, actor) {
+      if (!actor || actor.role !== 'operator' || actor.agent_kind !== 'main' ||
+          typeof actor.agent_id !== 'string' || !actor.agent_id.trim()) {
+        throw serviceError('PERMISSION_DENIED', 'main-agent operator identity required for session access');
+      }
+      const session = sessionManager.get(sessionId);
+      if (session.owner !== actor.agent_id) throw serviceError('PERMISSION_DENIED', 'session belongs to another agent');
+      const browserId = service.browserSessions.get(sessionId);
+      if (!browserId) return {
+        session_id: session.session_id, state: session.state, revision: session.revision,
+        browser_backed: session.browser_backed, browser_engine: session.browser_engine,
+      };
+      const [summary, documentGeneration] = await Promise.all([
+        browserSessionManager.inspect(browserId, 'summary'),
+        browserSessionManager.documentGeneration(browserId),
+      ]);
+      const latest = sessionManager.get(sessionId);
+      if (latest.revision !== session.revision) throw serviceError('STALE_SESSION_REVISION', 'session changed during inspection');
+      return {
+        session_id: latest.session_id, state: latest.state, revision: latest.revision,
+        browser_backed: latest.browser_backed, browser_engine: latest.browser_engine,
+        url: summary.url, document_generation: documentGeneration,
+      };
+    },
+    async inspect(sessionId, expectedRevision, source, selector, actor, signal) {
+      const session = sessionManager.get(sessionId);
+      if (!actor || actor.role !== 'operator' || actor.agent_kind !== 'main' ||
+          typeof actor.agent_id !== 'string' || !actor.agent_id.trim()) {
+        throw serviceError('PERMISSION_DENIED', 'main-agent operator identity required for session inspection');
+      }
+      if (session.owner !== actor.agent_id) throw serviceError('PERMISSION_DENIED', 'session belongs to another agent');
+      if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0) {
+        throw serviceError('INVALID_INPUT', 'expected_revision must be a nonnegative safe integer');
+      }
+      if (session.revision !== expectedRevision) throw serviceError('STALE_SESSION_REVISION', 'session revision changed');
+      if (!session.browser_backed || session.state !== 'ready') throw serviceError('BROWSER_SESSION_UNAVAILABLE', 'session is not a ready browser session');
+      if (!['summary', 'dom', 'css', 'a11y'].includes(source)) throw serviceError('INVALID_INPUT', 'source must be summary, dom, css or a11y');
+      if (source === 'css' && (typeof selector !== 'string' || !selector.trim() || selector.length > 256)) {
+        throw serviceError('INVALID_INPUT', 'selector is required for CSS inspection and must be at most 256 characters');
+      }
+      if (signal?.aborted || service.stopping) throw serviceError('REQUEST_ABORTED', 'session inspection was canceled');
+      const browserId = service.browserSessions.get(sessionId);
+      if (!browserId) throw serviceError('BROWSER_SESSION_UNAVAILABLE', 'browser session is unavailable');
+      const inspection = await browserSessionManager.inspect(browserId, source, source === 'css' ? { selector } : {});
+      if (signal?.aborted || service.stopping) throw serviceError('REQUEST_ABORTED', 'session inspection was canceled');
+      const latest = sessionManager.get(sessionId);
+      if (latest.revision !== expectedRevision || latest.state !== 'ready') {
+        throw serviceError('STALE_SESSION_REVISION', 'session changed during inspection');
+      }
+      return { session_id: latest.session_id, state: latest.state, revision: latest.revision, document_generation: await browserSessionManager.documentGeneration(browserId), inspection };
+    },
+    async close(sessionId, expectedRevision, actor) {
+      if (!actor || actor.role !== 'operator' || actor.agent_kind !== 'main' ||
+          typeof actor.agent_id !== 'string' || !actor.agent_id.trim()) {
+        throw serviceError('PERMISSION_DENIED', 'main-agent operator identity required to close a session');
+      }
+      const current = sessionManager.get(sessionId);
+      if (current.owner !== actor.agent_id) throw serviceError('PERMISSION_DENIED', 'session belongs to another agent');
+      const session = await closeManagedBrowserSession(sessionId, expectedRevision, service);
+      return { session_id: session.session_id, state: session.state, revision: session.revision };
+    },
+  }),
+    promotion: promotionApi,
+    execute: async (command, principal, signal) => {
+      if (command.operation === 'close') service.clearCandidatePreviewSession(command.session_id);
+      return service.labCandidates.execute(command, principal, signal);
+    },
+  async executeForWorkflow(workflowId, command, actor, signal) {
+    if (!actor || typeof actor.agent_id !== 'string' || !actor.agent_id.trim() || !['main', 'sub'].includes(actor.agent_kind)) {
+      throw serviceError('PERMISSION_DENIED', 'verified OMP agent identity required for candidate operations');
+    }
+    const workflow = workflowOwner(workflowId, actor);
+    if (signal?.aborted) throw serviceError('REQUEST_CANCELLED', 'candidate operation canceled');
+    if (!command || typeof command !== 'object' || Array.isArray(command) ||
+        !['fork', 'inspect', 'patch', 'undo', 'redo', 'reset', 'history'].includes(command.operation)) {
+      throw serviceError('INVALID_INPUT', 'candidate operation is unsupported');
+    }
+    if (command.operation === 'fork') {
+      if (actor.agent_kind !== 'main') throw serviceError('PERMISSION_DENIED', 'only the main agent can fork a candidate');
+      if (workflow.state !== 'planning') throw serviceError('INVALID_WORKFLOW_TRANSITION', 'candidates can only be forked while planning');
+    } else {
+      const candidate = workflow.candidates.find(item => item.candidate_id === command.candidate_id);
+      if (!candidate) throw serviceError('CANDIDATE_NOT_FOUND', 'candidate is not part of this workflow');
+      const assignedCandidate = actor.agent_kind === 'sub' && candidate.agent_id === actor.agent_id;
+      const assignedReviewer = actor.agent_kind === 'sub' && workflow.reviewer?.agent_id === actor.agent_id;
+      const mutation = ['patch', 'undo', 'redo', 'reset'].includes(command.operation);
+      if (mutation && (!assignedCandidate || workflow.state !== 'candidate_work')) {
+        throw serviceError('PERMISSION_DENIED', 'only the assigned candidate subagent can refine this candidate');
+      }
+      if (!mutation && actor.agent_kind !== 'main' && !assignedCandidate && !assignedReviewer) {
+        throw serviceError('PERMISSION_DENIED', 'candidate inspection requires an assigned candidate, reviewer or integrator');
+      }
+    }
+    const result = await service.labCandidates.execute({
+      ...command,
+      session_id: workflow.session_id,
+    }, { credential_id: actor.credential_id, role: actor.role }, signal);
+    if (signal?.aborted) throw serviceError('REQUEST_CANCELLED', 'candidate operation canceled');
+    return result;
+  },
+  async previewCandidate(workflowId, candidateId, actor, signal) {
+    if (!actor || typeof actor.agent_id !== 'string' || !actor.agent_id.trim() || !['main', 'sub'].includes(actor.agent_kind)) {
+      throw serviceError('PERMISSION_DENIED', 'verified OMP agent identity required for candidate preview');
+    }
+    const workflow = workflowOwner(workflowId, actor);
+    const candidate = workflow.candidates.find(item => item.candidate_id === candidateId);
+    if (!candidate) throw serviceError('CANDIDATE_NOT_FOUND', 'candidate is not part of this workflow');
+    const assignedCandidate = actor.agent_kind === 'sub' && candidate.agent_id === actor.agent_id;
+    const assignedReviewer = actor.agent_kind === 'sub' && workflow.reviewer?.agent_id === actor.agent_id;
+    if (actor.agent_kind !== 'main' && !assignedCandidate && !assignedReviewer) {
+      throw serviceError('PERMISSION_DENIED', 'candidate preview requires an assigned candidate, reviewer or integrator');
+    }
+    const identity = { sessionId: workflow.session_id, candidateId, credentialId: actor.credential_id, role: actor.role };
+    await service.liveLab.grantCandidateFrame({ ...identity, enabled: true });
+    try {
+      const frame = await service.liveLab.captureCandidateFrame({ ...identity, signal });
+      const png = Buffer.from(frame.png);
+      return {
+        session_id: workflow.session_id, candidate_id: candidateId, revision: frame.revision,
+        document_generation: frame.document_generation, captured_at: frame.captured_at,
+        preview: { mime_type: 'image/png', width: png.readUInt32BE(16), height: png.readUInt32BE(20), byte_length: png.length, sha256: createHash('sha256').update(png).digest('hex') },
+      };
+    } finally {
+      await service.liveLab.grantCandidateFrame({ ...identity, enabled: false });
+    }
+  },
     async grantCandidateFrame({ sessionId, candidateId, credentialId, role, enabled }) {
       if (typeof enabled !== 'boolean' || !credentialId || !sessionId || !candidateId) throw serviceError('INVALID_INPUT', 'candidate frame consent identity is required');
       const key = JSON.stringify([credentialId, sessionId, candidateId]);

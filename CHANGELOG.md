@@ -1,3 +1,10 @@
+# SPECTRE 3.0.0-rc.4 candidate — unpublished
+
+- Adds shared JavaScript stable/prerelease release discovery and read-only `spectre update --check`. Prerelease tracking scans up to ten 100-entry pages, excludes drafts, uses SemVer ordering, and can move to a newer stable; build metadata is unsupported. A thin shell bootstrap is rendered from `package.json`, pinned to its release tag, and delegates install and RC3 migration to the existing installer lifecycle.
+- Keeps `spectre update --source PATH` for local candidate updates. RC3 remains immutable and requires a one-time install from a verified corrected RC4 package.
+- Intended stable and tag-specific bootstrap URLs are documented in `README.md`; they are not operational until owner-authorized publication and verified release assets.
+- Source regression passed on Linux x86-64 (`npm test`: 234 passed, 2 skipped; Live Lab: 3 passed). The updater acquired the published RC3 archive with SHA-256 `cb8848827949817f331643af105b915c0dee7a0ec5553c236f8b9770a9637ad2`. No higher compatible public SPECTRE 3 release exists; native model-backed OMP invocation remains unverified. This candidate is not a public release.
+
 # SPECTRE 3.0.0-rc.3 release candidate
 - Integrates main audit fixes with recovered RC2 implementation; preserves all 16 audited regression cases.
 - Verifies pinned managed Node 26.15.0 while system Node/npm are absent from installer PATH.

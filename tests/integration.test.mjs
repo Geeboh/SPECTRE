@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, copyFileSync, rmSync, chmodSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { test } from 'node:test';
@@ -10,6 +10,7 @@ import * as nodeModule from 'node:module';
 const pluginRoot = resolve(import.meta.dirname, '..');
 const runner = resolve(pluginRoot, 'src/spectre-qa.mjs');
 const diagnostic = resolve(pluginRoot, 'scripts/diagnose-install.mjs');
+const packageVersion = JSON.parse(readFileSync(resolve(pluginRoot, 'package.json'), 'utf8')).version;
 
 function fixture() {
   const dir = mkdtempSync(join(tmpdir(), 'omp-pwfast-test-'));
@@ -254,6 +255,10 @@ test('doctor: returns structured status without invoking a model or LLM', () => 
     assert.equal(report.configPresent, true);
     assert.equal(report.capabilities.schema_version, '1.0');
     assert.equal(report.capabilities.features.run.support, 'supported');
+    assert.equal(report.projectNative.ready, true);
+    assert.equal(report.managedExploratory.status, 'browser_cache_missing');
+    assert.equal(report.capabilities.features.explore.support, 'unsupported');
+    assert.equal(report.capabilities.features.managed_test.support, 'unsupported');
   } finally { rmSync(root, {recursive:true, force:true}); }
 });
 
@@ -339,10 +344,11 @@ test('version: no project or model required', () => {
   try {
     const version = call(root, ['version']);
     assert.equal(version.status, 0, version.stderr);
-    assert.equal(version.stdout, 'SPECTRE QA engine v3.0.0-rc.3\n');
+    assert.equal(version.stdout, `SPECTRE QA engine v${packageVersion}\n`);
     const doctor = call(root, ['doctor']);
     assert.equal(doctor.status, 0, doctor.stderr);
     assert.equal(JSON.parse(doctor.stdout).packageJsonPresent, false);
+    assert.equal(JSON.parse(doctor.stdout).runnerVersion, packageVersion);
   } finally { rmSync(root, { recursive:true, force:true }); }
 });
 
@@ -414,6 +420,7 @@ test('extension: uses Node runner and surfaces failed subprocesses as tool error
     copyFileSync(runner, join(dynamicPlugin, 'src/spectre-qa.mjs'));
     copyFileSync(resolve(pluginRoot, 'src/contracts.mjs'), join(dynamicPlugin, 'src/contracts.mjs'));
     copyFileSync(resolve(pluginRoot, 'src/dashboard-auth.mjs'), join(dynamicPlugin, 'src/dashboard-auth.mjs'));
+    copyFileSync(resolve(pluginRoot, 'src/browser-cache.mjs'), join(dynamicPlugin, 'src/browser-cache.mjs'));
     const typescript = readFileSync(resolve(pluginRoot, 'src/main.ts'), 'utf8');
     assert.ok(!typescript.includes('spawn(process.execPath'));
     const transpiled = nodeModule.stripTypeScriptTypes(typescript, { mode: 'strip' });
@@ -425,7 +432,7 @@ test('extension: uses Node runner and surfaces failed subprocesses as tool error
     let command = null;
     let messages = 0;
     extension({
-      zod: { object: () => chain, enum: () => chain, number: () => chain, string: () => chain, boolean: () => chain, array: () => chain },
+      zod: { object: () => chain, enum: () => chain, number: () => chain, string: () => chain, boolean: () => chain, array: () => chain, any: () => chain },
       registerTool: tool => tools.set(tool.name, tool),
       registerCommand: (name, value) => { assert.equal(name, 'spectre'); command = value; },
       sendMessage: message => { messages++; assert.match(message.content, /Use spectre_manage/); },
@@ -433,9 +440,29 @@ test('extension: uses Node runner and surfaces failed subprocesses as tool error
     const tool = tools.get('spectre_manage');
     assert.ok(tool?.execute, 'spectre_manage must register');
     assert.ok(tools.get('spectre_lab')?.execute, 'spectre_lab must register');
+    const lab = tools.get('spectre_lab');
+    const previousConfigHome = process.env.XDG_CONFIG_HOME;
+    process.env.XDG_CONFIG_HOME = join(root, 'missing-dashboard-config');
+    try {
+      await assert.rejects(
+        () => lab.execute('lab-missing-auth', {
+          action: 'create',
+          mode: 'small',
+          session_id: 'integration-test',
+          baseline_revision: 0,
+        }, undefined, undefined, { cwd: root, agent: { kind: 'main', id: 'integration-test' } }),
+        /SPECTRE Lab dashboard auth is missing\. Check `spectre status`; use `spectre dashboard` only when no existing or ambiguous SPECTRE service is present\./,
+      );
+      assert.equal(existsSync(join(root, 'missing-dashboard-config', 'spectre', 'dashboard-auth.json')), false);
+    } finally {
+      if (previousConfigHome === undefined) delete process.env.XDG_CONFIG_HOME;
+      else process.env.XDG_CONFIG_HOME = previousConfigHome;
+    }
     const ctx = { cwd: root, ui: { notify: message => assert.match(message, /Use \/spectre/) } };
     const version = await tool.execute('manage-version', { action: 'version' }, undefined, undefined, ctx);
-    assert.match(version.content[0].text, /SPECTRE 3\.0\.0-rc\.3; QA engine v3\.0\.0-rc\.3/);
+    assert.equal(version.details.pluginVersion, packageVersion);
+    assert.equal(version.details.qaEngineVersion, packageVersion);
+    assert.ok(version.content[0].text.includes(`SPECTRE ${packageVersion}; QA engine v${packageVersion}`));
     assert.match(version.content[0].text, /src\/spectre-qa\.mjs/);
     await command.handler('version', ctx);
     assert.equal(messages, 1, 'the OMP command delegates as a user-authored message');
@@ -459,5 +486,42 @@ test('extension: uses Node runner and surfaces failed subprocesses as tool error
     else process.env.FAKE_DELAY_MS = previousDelay;
     rmSync(root, { recursive: true, force: true });
     rmSync(dynamicPlugin, { recursive: true, force: true });
+  }
+});
+test('Mode C fixture D executes one configured Chromium project test', () => {
+  const root = mkdtempSync(join(tmpdir(), 'spectre-mode-c-native-'));
+  const project = join(root, 'project');
+  const testName = 'Mode C fixture D actual Chromium test';
+  try {
+    mkdirSync(join(project, 'node_modules', '.bin'), { recursive: true });
+    mkdirSync(join(project, 'node_modules', '@playwright'), { recursive: true });
+    mkdirSync(join(project, 'tests'), { recursive: true });
+    symlinkSync(resolve(pluginRoot, 'node_modules', '.bin', 'playwright'), join(project, 'node_modules', '.bin', 'playwright'));
+    symlinkSync(resolve(pluginRoot, 'node_modules', '@playwright', 'test'), join(project, 'node_modules', '@playwright', 'test'), 'dir');
+    writeFileSync(join(project, 'package.json'), '{"name":"mode-c-fixture","private":true,"type":"module"}');
+    writeFileSync(join(project, 'playwright.config.mjs'), `export default { testDir: './tests', testMatch: '**/*.spec.mjs', projects: [{ name: 'chromium', use: { browserName: 'chromium' } }], reporter: [['json']] };`);
+    writeFileSync(join(project, 'tests', 'native.spec.mjs'), `import { test, expect } from '@playwright/test';\ntest(${JSON.stringify(testName)}, async ({ page }) => { await page.setContent('<h1>Native Mode C</h1>'); await expect(page.getByRole('heading', { name: 'Native Mode C' })).toBeVisible(); });\n`);
+    const { chromium } = nodeModule.createRequire(import.meta.url)('playwright');
+    const browserCache = dirname(dirname(dirname(chromium.executablePath())));
+    const result = spawnSync(process.execPath, [
+      resolve(pluginRoot, 'bin/spectre.mjs'),
+      'test',
+      '--profile', 'quick',
+      '--browser', 'chromium',
+      '--workers', '1',
+    ], {
+      cwd: project,
+      env: { ...process.env, PLAYWRIGHT_BROWSERS_PATH: browserCache },
+      encoding: 'utf8',
+      timeout: 60_000,
+    });
+    assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+    const report = JSON.parse(readFileSync(join(project, '.playwright-fast', 'last-run.json'), 'utf8'));
+    assert.equal(report.stats.expected, 1);
+    assert.equal(report.stats.unexpected, 0);
+    assert.equal(report.stats.skipped, 0);
+    assert.ok(JSON.stringify(report).includes(testName));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
   }
 });
