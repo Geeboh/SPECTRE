@@ -51,9 +51,22 @@ RC3 is immutable and cannot use the corrected forward updater. For the one-time 
 
 For a local or offline candidate, use `spectre update --source /absolute/path/to/verified-candidate`. This avoids GitHub release discovery; dependency or browser provisioning may still need network access or existing caches. Full offline behavior is unverified.
 
-### Ongoing updates and removal
+### Ongoing updates, status, diagnostics, and rollback
 
-`spectre update` checks stable releases by default. `spectre update --check` is read-only. Use `spectre update --channel prerelease` to track supported prereleases; updates never downgrade. Use `spectre uninstall` to remove SPECTRE-owned components while retaining user data. Purge requires separate confirmation; see `spectre uninstall --help`.
+Run automatic prerelease updates, check availability without writing, or inspect status and diagnostics:
+
+```bash
+spectre update --channel prerelease
+spectre update --check
+spectre status --json
+spectre doctor --json
+```
+
+Failed activation restores the previous working generation automatically. For a manual rollback to the previously published RC3 package, run this command. It downloads and checksum-verifies RC3, uninstalls only SPECTRE-owned components, keeps user data, then reinstalls RC3:
+
+```bash
+set -euo pipefail; umask 077; d="$(mktemp -d "${TMPDIR:-/tmp}/spectre-rollback.XXXXXX")"; trap 'rm -rf -- "$d"' EXIT; base='https://github.com/Geeboh/SPECTRE/releases/download/v3.0.0-rc.3'; archive='spectre-3.0.0-rc.3-linux-x64.tar.gz'; curl -fL --max-time 30 -o "$d/$archive" "$base/$archive"; curl -fL --max-time 30 -o "$d/$archive.sha256" "$base/$archive.sha256"; (cd "$d" && sha256sum -c "$archive.sha256"); tar -xzf "$d/$archive" -C "$d"; spectre uninstall; cd "$d/spectre-3.0.0-rc.3"; ./install.sh --plugin
+```
 
 Only Linux x86-64 is qualified for RC4. Provider-backed model inference is outside lifecycle qualification. RC4 remains a prerelease, not stable 3.0.0.
 
