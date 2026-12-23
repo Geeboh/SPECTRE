@@ -31,32 +31,51 @@ Mode A and managed Mode B accept up to five `--click ACCESSIBLE_NAME` steps, eac
 
 `spectre_lab` requires initialized dashboard authentication. If it reports missing auth, check `spectre status` first. Use `spectre dashboard` for first-start initialization only when there is no existing or ambiguous SPECTRE service. If config, data, or service ownership is present or unclear, preserve it and do not start or repair a service. First startup creates SPECTRE-owned dashboard state and may print an operator token; treat it as a secret.
 
-## Install
+## Install and update
 
-Download and verify the published Linux x86-64 RC3 archive before extraction:
-There is no public one-command bootstrap. Initial install requires downloading the archive, verifying its checksum, extracting it, then running `./install.sh --plugin`.
+### Planned public bootstrap — not operational
 
-
+Stable and tag-specific bootstrap URLs and checksum sidecars below are intended examples only. They are not operational or verified until owner-authorized publication. Do not run them yet. Bootstrap targets Linux x86-64; other platforms are not qualified.
 
 ```bash
-curl -fLO https://github.com/Geeboh/SPECTRE/releases/download/v3.0.0-rc.3/spectre-3.0.0-rc.3-linux-x64.tar.gz
-curl -fLO https://github.com/Geeboh/SPECTRE/releases/download/v3.0.0-rc.3/spectre-3.0.0-rc.3-linux-x64.tar.gz.sha256
-sha256sum -c spectre-3.0.0-rc.3-linux-x64.tar.gz.sha256
-tar -xzf spectre-3.0.0-rc.3-linux-x64.tar.gz
-cd spectre-3.0.0-rc.3
-./install.sh --plugin
+set -euo pipefail
+umask 077
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/spectre-bootstrap.XXXXXX")
+cleanup() { rm -rf -- "$tmp"; }
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' HUP TERM
+
+# Choose one intended bootstrap URL after publication.
+bootstrap_url='https://github.com/Geeboh/SPECTRE/releases/latest/download/bootstrap-spectre.sh'
+bootstrap_args=(--plugin)
+# For RC4, select the tag-specific bootstrap asset; that URL pins the exact version.
+# bootstrap_url='https://github.com/Geeboh/SPECTRE/releases/download/v3.0.0-rc.4/bootstrap-spectre.sh'
+# bootstrap_args=(--plugin --channel prerelease)
+
+curl -fL --max-time 20 -o "$tmp/bootstrap-spectre.sh" "$bootstrap_url"
+curl -fL --max-time 20 -o "$tmp/bootstrap-spectre.sh.sha256" "$bootstrap_url.sha256"
+(cd "$tmp" && sha256sum -c bootstrap-spectre.sh.sha256)
+bash "$tmp/bootstrap-spectre.sh" "${bootstrap_args[@]}"
 ```
 
-The published archive SHA-256 is `cb8848827949817f331643af105b915c0dee7a0ec5553c236f8b9770a9637ad2`. Do not install if checksum verification fails.
+The release build renders the script tag from `package.json` with `node scripts/render-bootstrap.mjs > "$RELEASE_STAGE/bootstrap-spectre.sh"`. The tag-specific bootstrap asset downloads and verifies only that tag's archive and sidecar, then safely extracts it and calls the existing installer. The installer runs the packaged Node bootstrap and lifecycle transaction. Release manifests must contain release-relative artifact names and metadata only, with no local paths or credentials. Bootstrap URLs and the script sidecar remain unpublished and unverified. Bootstrap supports Linux x86-64 only.
 
-For clean installs and one-time RC3 migration, run `./install.sh --plugin` from the verified candidate directory. For ongoing RC4+ upgrades, use the installed public launcher: `spectre update --source /absolute/path/to/verified-candidate`.
-For v2.0.3 migration, run `./install.sh --authorize-legacy-path /absolute/path/to/omp-playwright-fast-v2.0.3` from the extracted RC3 directory.
+### Existing RC3 migration
 
-RC3 public updater cannot provision RC4-owned Chromium cache or dispatch corrected lifecycle. One-time RC3 migration: enter verified corrected RC4 package directory and run `./install.sh --plugin`. Corrected RC4 `spectre update --source /absolute/path/to/verified-candidate` validates npm package integrity, lockfile, Node 24+, Linux x64, and minimum launcher version before incoming-lifecycle handoff; SPECTRE's existing transaction handles staging and rollback. RC3-to-RC4 public update unsupported; use installer once.
+RC3 is immutable and cannot use the corrected forward updater. For the one-time RC3-to-RC4 transition, use a checksum-verified corrected RC4 package and run `./install.sh --plugin` from that package. Then use the installed `spectre` launcher for ongoing updates. The published RC3 archive SHA-256 is `cb8848827949817f331643af105b915c0dee7a0ec5553c236f8b9770a9637ad2`.
+
+For a local or offline candidate, use `spectre update --source /absolute/path/to/verified-candidate`. This avoids GitHub release discovery; dependency or browser provisioning may still need network access or existing caches. Full offline behavior is unverified.
+
+### Ongoing updates and removal
+
+`spectre update` checks stable releases by default. `spectre update --check` is read-only. `--channel prerelease` tracks the highest non-draft supported SemVer release and can move to a newer stable release; `--channel stable` returns to stable-only tracking. Updates never downgrade. The bootstrap script's release URL pins its exact version. Supported tags use `vMAJOR.MINOR.PATCH[-identifiers]`; build metadata is rejected. No compatible higher SPECTRE 3 release is public yet, so real newer-release acquisition remains unverified.
+
+Run `spectre uninstall` to remove SPECTRE-owned components and retain user data. Purge requires separate confirmation; see `spectre uninstall --help`.
+
+Only Linux x86-64 is qualified. Actual model-backed native OMP tool invocation and a published bootstrap remain unverified. This candidate is not a public release.
+
 ## Automatic adoption
-
-
-Run `spectre uninstall` to remove owned installation components and preserve user data. Purge requires the separate confirmation shown by `spectre uninstall --help`.
 
 `AGENTS.snippet.md` contains project workspace, release-scope, diagnostic, data-preservation and browser-QA guidance. OMP integration exposes `spectre_manage` for QA and `spectre_lab` for typed Live Lab workflows; these tools do not run on every file write.
 

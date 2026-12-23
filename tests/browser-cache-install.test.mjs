@@ -1,13 +1,37 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { chmodSync, cpSync, createReadStream, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { spawn, spawnSync } from 'node:child_process';
 import { homedir, tmpdir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { PersistentStore } from '../src/storage.mjs';
 import { startSelfTestFixture } from '../src/selftest/fixture-server.mjs';
 
 const packageRoot = resolve(import.meta.dirname, '..');
+function fileDigest(path) {
+  return createHash('sha256').update(readFileSync(path)).digest('hex');
+}
+
+async function treeDigest(root) {
+  const hash = createHash('sha256');
+  async function visit(directory, relative = '') {
+    for (const name of readdirSync(directory).sort()) {
+      const path = join(directory, name);
+      const itemPath = relative ? `${relative}/${name}` : name;
+      const info = lstatSync(path);
+      const type = info.isDirectory() ? 'd' : info.isFile() ? 'f' : info.isSymbolicLink() ? 'l' : '?';
+      hash.update(`${type}\\0${itemPath}\\0${info.mode}\\0${info.size}\\0`);
+      if (info.isDirectory()) await visit(path, itemPath);
+      else if (info.isSymbolicLink()) hash.update(readlinkSync(path));
+      else if (info.isFile()) for await (const chunk of createReadStream(path)) hash.update(chunk);
+      else throw new Error(`unsupported generation entry ${itemPath}`);
+    }
+  }
+  await visit(root);
+  return hash.digest('hex');
+}
 
 test('clean install and changed-provisioning public update preserve owned Chromium and state', { timeout: 720_000 }, async () => {
   const root = mkdtempSync(join(tmpdir(), 'spectre-browser-cache-install-'));
@@ -28,11 +52,23 @@ test('clean install and changed-provisioning public update preserve owned Chromi
     PATH: `${dirname(process.execPath)}:/usr/local/bin:/bin`,
     npm_config_cache: process.env.npm_config_cache || join(homedir(), '.npm'),
   };
+  const installTools = join(root, 'install-tools');
+  mkdirSync(installTools);
+  const ompStub = join(installTools, 'omp');
+  writeFileSync(ompStub, `#!/bin/sh
+if [ "$1" = plugin ] && [ "$2" = list ]; then
+  echo '{"npm":[],"marketplace":[]}'
+else
+  exit 2
+fi
+`);
+  chmodSync(ompStub, 0o700);
+  const installEnv = { ...env, PATH: `${installTools}${delimiter}${env.PATH}` };
   assert.equal(Object.hasOwn(env, 'PLAYWRIGHT_BROWSERS_PATH'), false);
   let fixture;
   try {
-    const install = spawnSync(process.execPath, [join(packageRoot, 'bin/spectre.mjs'), 'install', '--source', packageRoot], {
-      cwd: root, env, encoding: 'utf8', timeout: 300_000, maxBuffer: 4 * 1024 * 1024,
+    const install = spawnSync('/bin/bash', [join(packageRoot, 'install.sh'), '--standalone', '--channel', 'prerelease'], {
+      cwd: root, env: installEnv, encoding: 'utf8', timeout: 300_000, maxBuffer: 4 * 1024 * 1024,
     });
     assert.equal(install.status, 0, install.stderr || install.stdout);
 
@@ -40,6 +76,9 @@ test('clean install and changed-provisioning public update preserve owned Chromi
     const roots = readdirSync(generations).filter(name => !name.startsWith('.'));
     assert.equal(roots.length, 1);
     const installRoot = join(generations, roots[0]);
+    const lifecycleState = JSON.parse(readFileSync(join(state, 'spectre', 'lifecycle.json'), 'utf8'));
+    assert.equal(lifecycleState.integrationMode, 'standalone');
+    assert.equal(lifecycleState.updateChannel, 'prerelease');
     const stateDb = join(state, 'spectre', 'state.db');
     const store = new PersistentStore(stateDb);
     store.put('session', 'upgrade-fixture', { session_id: 'upgrade-fixture', state: 'preserved' });
@@ -62,6 +101,84 @@ test('clean install and changed-provisioning public update preserve owned Chromi
 
     const installedCli = join(installRoot, 'bin/spectre.mjs');
     const publicLauncher = join(home, '.local', 'bin', 'spectre');
+    const releaseMock = join(root, 'release-check-mock.mjs');
+    writeFileSync(releaseMock, `globalThis.fetch = async input => {\n  const url = new URL(String(input));\n  if (url.origin === 'https://api.github.com' && url.pathname === '/repos/Geeboh/SPECTRE/releases') return new Response(process.env.SPECTRE_TEST_RELEASE_JSON, { status: 200, headers: { 'content-type': 'application/json' } });\n  if (url.hostname === 'github.com' && url.pathname.endsWith('/release-manifest.json')) return new Response(process.env.SPECTRE_TEST_RELEASE_MANIFEST, { status: 200 });\n  if (url.hostname === 'github.com' && url.pathname.endsWith('.sha256')) return new Response(process.env.SPECTRE_TEST_RELEASE_SIDECAR, { status: 200 });\n  throw new Error('unexpected mocked release asset request');\n};\n`);
+    const releaseMockOptions = `--import=${pathToFileURL(releaseMock).href}`;
+    const releaseAsset = name => ({ name, size: 32, digest: `sha256:${'a'.repeat(64)}`, browser_download_url: `https://github.com/Geeboh/SPECTRE/releases/download/v3.0.0/${encodeURIComponent(name)}` });
+    const oldPrerelease = { id: 501, url: 'https://api.github.com/repos/Geeboh/SPECTRE/releases/501', html_url: 'https://github.com/Geeboh/SPECTRE/releases/tag/v3.0.0-rc.3', tag_name: 'v3.0.0-rc.3', draft: false, prerelease: true, assets: [] };
+    const persistChannel = spawnSync(publicLauncher, ['update', '--channel', 'prerelease', '--json'], {
+      cwd: consumer, env: { ...env, NODE_OPTIONS: releaseMockOptions, SPECTRE_TEST_RELEASE_JSON: JSON.stringify([oldPrerelease]) }, encoding: 'utf8', timeout: 30_000,
+    });
+    assert.equal(persistChannel.status, 0, persistChannel.stderr || persistChannel.stdout);
+    assert.equal(JSON.parse(readFileSync(join(state, 'spectre', 'lifecycle.json'), 'utf8')).updateChannel, 'prerelease');
+
+    const stableRelease = {
+      id: 502, url: 'https://api.github.com/repos/Geeboh/SPECTRE/releases/502', html_url: 'https://github.com/Geeboh/SPECTRE/releases/tag/v3.0.0',
+      tag_name: 'v3.0.0', draft: false, prerelease: false,
+      assets: [releaseAsset('release-manifest.json'), releaseAsset('spectre-3.0.0-linux-x64.tar.gz'), releaseAsset('spectre-3.0.0-linux-x64.tar.gz.sha256')],
+    };
+    const lifecycleManifest = join(state, 'spectre', 'lifecycle.json');
+    const lifecycleHistory = join(state, 'spectre', 'lifecycle-history.jsonl');
+    const generationsRoot = join(data, 'spectre', 'generations');
+    const beforeCheck = {
+      manifest: fileDigest(lifecycleManifest), history: fileDigest(lifecycleHistory), config: fileDigest(configFile),
+      sqlite: fileDigest(stateDb), generations: await treeDigest(generationsRoot),
+    };
+    const check = spawnSync(publicLauncher, ['update', '--check', '--channel', 'stable', '--json'], {
+      cwd: consumer, env: { ...env, NODE_OPTIONS: releaseMockOptions, SPECTRE_TEST_RELEASE_JSON: JSON.stringify([stableRelease]) }, encoding: 'utf8', timeout: 30_000,
+    });
+    assert.equal(check.status, 0, check.stderr || check.stdout);
+    const checkReport = JSON.parse(check.stdout);
+    assert.equal(checkReport.ready, true);
+    assert.equal(checkReport.candidateVersion, '3.0.0');
+    assert.equal(checkReport.channel, 'stable');
+    assert.deepEqual({
+      manifest: fileDigest(lifecycleManifest), history: fileDigest(lifecycleHistory), config: fileDigest(configFile),
+      sqlite: fileDigest(stateDb), generations: await treeDigest(generationsRoot),
+    }, beforeCheck);
+    const failedCheck = spawnSync(publicLauncher, ['update', '--check', '--channel', 'stable'], {
+      cwd: consumer, env: { ...env, NODE_OPTIONS: releaseMockOptions, SPECTRE_TEST_RELEASE_JSON: 'not-json' }, encoding: 'utf8', timeout: 30_000,
+    });
+    assert.notEqual(failedCheck.status, 0);
+    assert.deepEqual({
+      manifest: fileDigest(lifecycleManifest), history: fileDigest(lifecycleHistory), config: fileDigest(configFile),
+      sqlite: fileDigest(stateDb), generations: await treeDigest(generationsRoot),
+    }, beforeCheck);
+    const remoteVersion = '3.0.0';
+    const remoteArchiveName = `spectre-${remoteVersion}-linux-x64.tar.gz`;
+    const remoteHash = 'f'.repeat(64);
+    const remoteManifest = JSON.stringify({
+      product: 'SPECTRE',
+      version: remoteVersion,
+      release_tag: `v${remoteVersion}`,
+      release_url: `https://github.com/Geeboh/SPECTRE/releases/tag/v${remoteVersion}`,
+      status: 'qualified-stable', release_type: 'GitHub release', platform: 'Linux x86-64',
+      source_commit: 'a'.repeat(40), artifact_code_commit: 'b'.repeat(40), artifact_code_tree: 'c'.repeat(40),
+      artifact: { size_bytes: 4096, sha256: remoteHash, package_manifest_version: remoteVersion, package_lock_version: remoteVersion, cli_version: remoteVersion },
+    });
+    const badRemoteSidecar = `${'0'.repeat(64)}  ${remoteArchiveName}\n`;
+    const remoteAsset = (name, bytes, sha = createHash('sha256').update(bytes).digest('hex')) => ({
+      name, size: Buffer.byteLength(bytes), digest: `sha256:${sha}`,
+      browser_download_url: `https://github.com/Geeboh/SPECTRE/releases/download/v${remoteVersion}/${encodeURIComponent(name)}`,
+    });
+    const badRelease = {
+      id: 503, url: 'https://api.github.com/repos/Geeboh/SPECTRE/releases/503', html_url: 'https://github.com/Geeboh/SPECTRE/releases/tag/v3.0.0',
+      tag_name: 'v3.0.0', draft: false, prerelease: false,
+      assets: [remoteAsset('release-manifest.json', remoteManifest), remoteAsset(remoteArchiveName, 'x'.repeat(4096), remoteHash), remoteAsset(`${remoteArchiveName}.sha256`, badRemoteSidecar)],
+    };
+    const beforeFailedAcquire = {
+      manifest: fileDigest(lifecycleManifest), history: fileDigest(lifecycleHistory), config: fileDigest(configFile), sqlite: fileDigest(stateDb), generations: await treeDigest(generationsRoot),
+    };
+    const failedAcquire = spawnSync(publicLauncher, ['update', '--channel', 'stable', '--json'], {
+      cwd: consumer,
+      env: { ...env, NODE_OPTIONS: releaseMockOptions, SPECTRE_TEST_RELEASE_JSON: JSON.stringify([badRelease]), SPECTRE_TEST_RELEASE_MANIFEST: remoteManifest, SPECTRE_TEST_RELEASE_SIDECAR: badRemoteSidecar },
+      encoding: 'utf8', timeout: 30_000,
+    });
+    assert.notEqual(failedAcquire.status, 0);
+    assert.match(`${failedAcquire.stdout}\n${failedAcquire.stderr}`, /checksum sidecar disagrees with its manifest/);
+    assert.deepEqual({
+      manifest: fileDigest(lifecycleManifest), history: fileDigest(lifecycleHistory), config: fileDigest(configFile), sqlite: fileDigest(stateDb), generations: await treeDigest(generationsRoot),
+    }, beforeFailedAcquire);
     const selftest = spawnSync(process.execPath, [installedCli, 'selftest', '--json'], {
       cwd: consumer, env, encoding: 'utf8', timeout: 120_000, maxBuffer: 4 * 1024 * 1024,
     });
@@ -129,7 +246,7 @@ test('clean install and changed-provisioning public update preserve owned Chromi
     const lifecycleSource = readFileSync(lifecycleFile, 'utf8');
     const dependencyInstall = "['ci', '--omit=dev', '--ignore-scripts']";
     assert.ok(lifecycleSource.includes(dependencyInstall));
-    const lifecycleEntry = 'async function lifecycleInstall(sourceValue, updating, authorizeLegacyPath = null) {\n';
+    const lifecycleEntry = 'async function lifecycleInstall(sourceValue, updating, authorizeLegacyPath = null, requestedUpdateChannel = null) {\n';
     assert.ok(lifecycleSource.includes(lifecycleEntry));
     const pathSetup = '  if (process.env.SPECTRE_TEST_NPM_BIN) process.env.PATH = `${process.env.SPECTRE_TEST_NPM_BIN}:${process.env.PATH}`;\n';
     const changedLifecycle = lifecycleSource.replace(dependencyInstall, "['ci', '--omit=dev', '--ignore-scripts', '--prefer-offline']").replace(lifecycleEntry, lifecycleEntry + pathSetup);
@@ -146,9 +263,15 @@ test('clean install and changed-provisioning public update preserve owned Chromi
     const incompatibleSource = join(root, 'incompatible-source');
     mkdirSync(join(incompatibleSource, 'bin'), { recursive: true });
     const incompatibleManifest = JSON.parse(readFileSync(join(updateSource, 'package.json'), 'utf8'));
+    incompatibleManifest.version = '3.0.0-rc.5';
     incompatibleManifest.spectre.updateContract.minimumLauncherVersion = '3.0.0-rc.5';
+    const incompatibleLock = JSON.parse(readFileSync(join(updateSource, 'package-lock.json'), 'utf8'));
+    incompatibleLock.version = incompatibleManifest.version;
+    incompatibleLock.packages[''].version = incompatibleManifest.version;
+    const incompatibleLockBytes = `${JSON.stringify(incompatibleLock, null, 2)}\n`;
+    incompatibleManifest.spectre.updateContract.packageLockSha512 = createHash('sha512').update(incompatibleLockBytes).digest('hex');
     writeFileSync(join(incompatibleSource, 'package.json'), JSON.stringify(incompatibleManifest));
-    writeFileSync(join(incompatibleSource, 'package-lock.json'), readFileSync(join(updateSource, 'package-lock.json')));
+    writeFileSync(join(incompatibleSource, 'package-lock.json'), incompatibleLockBytes);
     writeFileSync(join(incompatibleSource, 'bin', 'spectre.mjs'), readFileSync(join(updateSource, 'bin', 'spectre.mjs')));
     const incompatibleInstall = spawnSync(publicLauncher, ['install', '--source', incompatibleSource], {
       cwd: consumer, env, encoding: 'utf8', timeout: 30_000, maxBuffer: 1024 * 1024,
@@ -181,7 +304,7 @@ test('clean install and changed-provisioning public update preserve owned Chromi
     });
     assert.equal(interruptedUpdate.status, 86, interruptedUpdate.stderr || interruptedUpdate.stdout);
     assert.equal(existsSync(join(state, 'spectre', 'lifecycle-journal.json')), true);
-    const retriedUpdate = spawnSync(publicLauncher, ['update', '--source', updateSource], {
+    const retriedUpdate = spawnSync(publicLauncher, ['update', '--source', updateSource, '--channel', 'prerelease'], {
       cwd: consumer, env: updateEnv, encoding: 'utf8', timeout: 300_000, maxBuffer: 4 * 1024 * 1024,
     });
     assert.equal(retriedUpdate.status, 0, retriedUpdate.stderr || retriedUpdate.stdout);
@@ -191,6 +314,7 @@ test('clean install and changed-provisioning public update preserve owned Chromi
     const installedAfterUpdate = JSON.parse(readFileSync(join(state, 'spectre', 'lifecycle.json'), 'utf8'));
     assert.equal(installedAfterUpdate.version, JSON.parse(readFileSync(join(updateSource, 'package.json'), 'utf8')).version);
     assert.notEqual(installedAfterUpdate.installRoot, installRoot);
+    assert.equal(installedAfterUpdate.updateChannel, 'prerelease');
     assert.deepEqual(readFileSync(configFile), originalConfig);
     const reopened = new PersistentStore(stateDb);
     assert.deepEqual(reopened.get('session', 'upgrade-fixture'), { session_id: 'upgrade-fixture', state: 'preserved' });
@@ -202,6 +326,13 @@ test('clean install and changed-provisioning public update preserve owned Chromi
       cwd: consumer, env: updateEnv, encoding: 'utf8', timeout: 120_000, maxBuffer: 4 * 1024 * 1024,
     });
     assert.equal(repeatedUpdate.status, 0, repeatedUpdate.stderr || repeatedUpdate.stdout);
+    assert.equal(JSON.parse(readFileSync(join(state, 'spectre', 'lifecycle.json'), 'utf8')).updateChannel, 'prerelease');
+    const stableTransition = spawnSync(publicLauncher, ['update', '--source', updateSource, '--channel', 'stable'], {
+      cwd: consumer, env: updateEnv, encoding: 'utf8', timeout: 120_000, maxBuffer: 4 * 1024 * 1024,
+    });
+    assert.equal(stableTransition.status, 0, stableTransition.stderr || stableTransition.stdout);
+    assert.equal(JSON.parse(readFileSync(join(state, 'spectre', 'lifecycle.json'), 'utf8')).updateChannel, 'stable');
+    assert.equal(readdirSync(generations).filter(name => !name.startsWith('.')).length, generationCount);
     assert.equal(readdirSync(generations).filter(name => !name.startsWith('.')).length, generationCount);
     const removed = spawnSync(publicLauncher, ['uninstall', '--keep-data'], {
       cwd: consumer, env, encoding: 'utf8', timeout: 120_000, maxBuffer: 4 * 1024 * 1024,

@@ -6,6 +6,13 @@ description: Use SPECTRE for Playwright QA, live browser design experiments, can
 # SPECTRE
 
 SPECTRE provides browser QA and Live Lab through one OMP plugin.
+## Install and update
+
+- Public bootstrap URLs are planned, not operational until owner-authorized publication. See README for stable and tag-specific commands; the URL pins the bootstrap tag.
+- For ongoing updates, use `spectre update`; `spectre update --check` is read-only. Stable excludes prereleases. `--channel prerelease` tracks the highest non-draft supported SemVer release and can move to a newer stable release; updates never downgrade. Supported tags use `vMAJOR.MINOR.PATCH[-identifiers]`; build metadata is rejected.
+- Use `spectre update --source PATH` for a local candidate. This avoids GitHub release discovery, but dependency or browser provisioning may still need network access or existing caches. Do not claim full offline support.
+- RC3 is immutable. Migrate once from a checksum-verified corrected RC4 package with `./install.sh --plugin`, then use the installed `spectre` launcher. `spectre uninstall` removes owned components and retains user data unless purge is separately confirmed.
+- Only Linux x86-64 is qualified. Do not claim public bootstrap availability, newer-release acquisition, or actual model-backed native OMP invocation.
 
 ## Browser QA
 
