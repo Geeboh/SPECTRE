@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { managedBrowserCachePath } from './browser-cache.mjs';
 const managedRequire = createRequire(import.meta.url);
 
-const QA_ENGINE_VERSION = '3.0.0-rc.4';
+const QA_ENGINE_VERSION = '3.0.0';
 const ROOT = process.cwd();
 const SPECTRE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const DIR = resolve(ROOT, '.playwright-fast');

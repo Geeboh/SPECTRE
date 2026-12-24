@@ -102,9 +102,10 @@ fi
     const installedCli = join(installRoot, 'bin/spectre.mjs');
     const publicLauncher = join(home, '.local', 'bin', 'spectre');
     const releaseMock = join(root, 'release-check-mock.mjs');
-    writeFileSync(releaseMock, `globalThis.fetch = async input => {\n  const url = new URL(String(input));\n  if (url.origin === 'https://api.github.com' && url.pathname === '/repos/Geeboh/SPECTRE/releases') return new Response(process.env.SPECTRE_TEST_RELEASE_JSON, { status: 200, headers: { 'content-type': 'application/json' } });\n  if (url.hostname === 'github.com' && url.pathname.endsWith('/release-manifest.json')) return new Response(process.env.SPECTRE_TEST_RELEASE_MANIFEST, { status: 200 });\n  if (url.hostname === 'github.com' && url.pathname.endsWith('.sha256')) return new Response(process.env.SPECTRE_TEST_RELEASE_SIDECAR, { status: 200 });\n  throw new Error('unexpected mocked release asset request');\n};\n`);
+    writeFileSync(releaseMock, `import { readFileSync } from 'node:fs';\nconst nativeFetch = globalThis.fetch.bind(globalThis);\nglobalThis.fetch = async (input, init) => {\n  const url = new URL(String(input));\n  if (url.origin === 'https://api.github.com' && url.pathname === '/repos/Geeboh/SPECTRE/releases') return new Response(process.env.SPECTRE_TEST_RELEASE_JSON, { status: 200, headers: { 'content-type': 'application/json' } });\n  if (url.hostname === 'github.com' && url.pathname.endsWith('/release-manifest.json')) return new Response(process.env.SPECTRE_TEST_RELEASE_MANIFEST, { status: 200 });\n  if (url.hostname === 'github.com' && url.pathname.endsWith('.sha256')) return new Response(process.env.SPECTRE_TEST_RELEASE_SIDECAR, { status: 200 });\n  if (url.hostname === 'github.com' && url.pathname.endsWith('.tar.gz')) return new Response(readFileSync(process.env.SPECTRE_TEST_RELEASE_ARCHIVE_PATH), { status: 200 });\n  if (['127.0.0.1', 'localhost', '::1'].includes(url.hostname)) return nativeFetch(input, init);\n  throw new Error(\`unexpected mocked release asset request: \${url.origin}\${url.pathname}\`);\n};\n`);
     const releaseMockOptions = `--import=${pathToFileURL(releaseMock).href}`;
-    const releaseAsset = name => ({ name, size: 32, digest: `sha256:${'a'.repeat(64)}`, browser_download_url: `https://github.com/Geeboh/SPECTRE/releases/download/v3.0.0/${encodeURIComponent(name)}` });
+    const remoteVersion = '3.0.1';
+    const releaseAsset = name => ({ name, size: 32, digest: `sha256:${'a'.repeat(64)}`, browser_download_url: `https://github.com/Geeboh/SPECTRE/releases/download/v${remoteVersion}/${encodeURIComponent(name)}` });
     const oldPrerelease = { id: 501, url: 'https://api.github.com/repos/Geeboh/SPECTRE/releases/501', html_url: 'https://github.com/Geeboh/SPECTRE/releases/tag/v3.0.0-rc.3', tag_name: 'v3.0.0-rc.3', draft: false, prerelease: true, assets: [] };
     const persistChannel = spawnSync(publicLauncher, ['update', '--channel', 'prerelease', '--json'], {
       cwd: consumer, env: { ...env, NODE_OPTIONS: releaseMockOptions, SPECTRE_TEST_RELEASE_JSON: JSON.stringify([oldPrerelease]) }, encoding: 'utf8', timeout: 30_000,
@@ -113,9 +114,9 @@ fi
     assert.equal(JSON.parse(readFileSync(join(state, 'spectre', 'lifecycle.json'), 'utf8')).updateChannel, 'prerelease');
 
     const stableRelease = {
-      id: 502, url: 'https://api.github.com/repos/Geeboh/SPECTRE/releases/502', html_url: 'https://github.com/Geeboh/SPECTRE/releases/tag/v3.0.0',
-      tag_name: 'v3.0.0', draft: false, prerelease: false,
-      assets: [releaseAsset('release-manifest.json'), releaseAsset('spectre-3.0.0-linux-x64.tar.gz'), releaseAsset('spectre-3.0.0-linux-x64.tar.gz.sha256')],
+      id: 502, url: 'https://api.github.com/repos/Geeboh/SPECTRE/releases/502', html_url: `https://github.com/Geeboh/SPECTRE/releases/tag/v${remoteVersion}`,
+      tag_name: `v${remoteVersion}`, draft: false, prerelease: false,
+      assets: [releaseAsset('release-manifest.json'), releaseAsset(`spectre-${remoteVersion}-linux-x64.tar.gz`), releaseAsset(`spectre-${remoteVersion}-linux-x64.tar.gz.sha256`)],
     };
     const lifecycleManifest = join(state, 'spectre', 'lifecycle.json');
     const lifecycleHistory = join(state, 'spectre', 'lifecycle-history.jsonl');
@@ -124,13 +125,13 @@ fi
       manifest: fileDigest(lifecycleManifest), history: fileDigest(lifecycleHistory), config: fileDigest(configFile),
       sqlite: fileDigest(stateDb), generations: await treeDigest(generationsRoot),
     };
-    const check = spawnSync(publicLauncher, ['update', '--check', '--channel', 'stable', '--json'], {
+    const check = spawnSync(publicLauncher, ['update', '--check', '--version', remoteVersion, '--channel', 'stable', '--json'], {
       cwd: consumer, env: { ...env, NODE_OPTIONS: releaseMockOptions, SPECTRE_TEST_RELEASE_JSON: JSON.stringify([stableRelease]) }, encoding: 'utf8', timeout: 30_000,
     });
     assert.equal(check.status, 0, check.stderr || check.stdout);
     const checkReport = JSON.parse(check.stdout);
     assert.equal(checkReport.ready, true);
-    assert.equal(checkReport.candidateVersion, '3.0.0');
+    assert.equal(checkReport.candidateVersion, remoteVersion);
     assert.equal(checkReport.channel, 'stable');
     assert.deepEqual({
       manifest: fileDigest(lifecycleManifest), history: fileDigest(lifecycleHistory), config: fileDigest(configFile),
@@ -144,15 +145,14 @@ fi
       manifest: fileDigest(lifecycleManifest), history: fileDigest(lifecycleHistory), config: fileDigest(configFile),
       sqlite: fileDigest(stateDb), generations: await treeDigest(generationsRoot),
     }, beforeCheck);
-    const remoteVersion = '3.0.0';
     const remoteArchiveName = `spectre-${remoteVersion}-linux-x64.tar.gz`;
-    const remoteHash = 'f'.repeat(64);
-    const remoteManifest = JSON.stringify({
+    let remoteHash = 'f'.repeat(64);
+    let remoteManifest = JSON.stringify({
       product: 'SPECTRE',
       version: remoteVersion,
       release_tag: `v${remoteVersion}`,
       release_url: `https://github.com/Geeboh/SPECTRE/releases/tag/v${remoteVersion}`,
-      status: 'qualified-stable', release_type: 'GitHub release', platform: 'Linux x86-64',
+      status: 'qualified-stable', release_type: 'stable', platform: 'Linux x86-64',
       source_commit: 'a'.repeat(40), artifact_code_commit: 'b'.repeat(40), artifact_code_tree: 'c'.repeat(40),
       artifact: { size_bytes: 4096, sha256: remoteHash, package_manifest_version: remoteVersion, package_lock_version: remoteVersion, cli_version: remoteVersion },
     });
@@ -162,8 +162,8 @@ fi
       browser_download_url: `https://github.com/Geeboh/SPECTRE/releases/download/v${remoteVersion}/${encodeURIComponent(name)}`,
     });
     const badRelease = {
-      id: 503, url: 'https://api.github.com/repos/Geeboh/SPECTRE/releases/503', html_url: 'https://github.com/Geeboh/SPECTRE/releases/tag/v3.0.0',
-      tag_name: 'v3.0.0', draft: false, prerelease: false,
+      id: 503, url: 'https://api.github.com/repos/Geeboh/SPECTRE/releases/503', html_url: `https://github.com/Geeboh/SPECTRE/releases/tag/v${remoteVersion}`,
+      tag_name: `v${remoteVersion}`, draft: false, prerelease: false,
       assets: [remoteAsset('release-manifest.json', remoteManifest), remoteAsset(remoteArchiveName, 'x'.repeat(4096), remoteHash), remoteAsset(`${remoteArchiveName}.sha256`, badRemoteSidecar)],
     };
     const beforeFailedAcquire = {
@@ -246,13 +246,57 @@ fi
     const lifecycleSource = readFileSync(lifecycleFile, 'utf8');
     const dependencyInstall = "['ci', '--omit=dev', '--ignore-scripts']";
     assert.ok(lifecycleSource.includes(dependencyInstall));
-    const lifecycleEntry = 'async function lifecycleInstall(sourceValue, updating, authorizeLegacyPath = null, requestedUpdateChannel = null) {\n';
+    const lifecycleEntry = 'async function lifecycleInstall(sourceValue, updating, authorizeLegacyPath = null, requestedUpdateChannel = null, rollback = null) {\n';
     assert.ok(lifecycleSource.includes(lifecycleEntry));
     const pathSetup = '  if (process.env.SPECTRE_TEST_NPM_BIN) process.env.PATH = `${process.env.SPECTRE_TEST_NPM_BIN}:${process.env.PATH}`;\n';
     const changedLifecycle = lifecycleSource.replace(dependencyInstall, "['ci', '--omit=dev', '--ignore-scripts', '--prefer-offline']").replace(lifecycleEntry, lifecycleEntry + pathSetup);
     writeFileSync(lifecycleFile, changedLifecycle);
+    const candidateManifest = JSON.parse(readFileSync(join(updateSource, 'package.json'), 'utf8'));
+    const candidateLock = JSON.parse(readFileSync(join(updateSource, 'package-lock.json'), 'utf8'));
+    candidateManifest.version = remoteVersion;
+    candidateManifest.spectre.updateContract.minimumLauncherVersion = '3.0.0';
+    candidateLock.version = remoteVersion;
+    candidateLock.packages[''].version = remoteVersion;
+    const candidateLockBytes = `${JSON.stringify(candidateLock, null, 2)}\n`;
+    candidateManifest.spectre.updateContract.packageLockSha512 = createHash('sha512').update(candidateLockBytes).digest('hex');
+    writeFileSync(join(updateSource, 'package.json'), `${JSON.stringify(candidateManifest, null, 2)}\n`);
+    writeFileSync(join(updateSource, 'package-lock.json'), candidateLockBytes);
+    for (const relative of ['bin/spectre.mjs', 'bin/spectre-status.mjs', 'src/main.ts', 'src/spectre-qa.mjs', 'src/service.mjs', 'scripts/diagnose-install.mjs', 'scripts/benchmark-m3.mjs', 'install.sh']) {
+      const path = join(updateSource, relative);
+      writeFileSync(path, readFileSync(path, 'utf8').replaceAll('3.0.0', remoteVersion));
+    }
+    const remotePackageRoot = join(root, `spectre-${remoteVersion}`);
+    cpSync(updateSource, remotePackageRoot, { recursive: true });
+    const remoteArchive = join(root, remoteArchiveName);
+    const packedRemote = spawnSync('/usr/bin/tar', ['-czf', remoteArchive, '-C', root, `spectre-${remoteVersion}`], { encoding: 'utf8' });
+    assert.equal(packedRemote.status, 0, packedRemote.stderr);
+    const remoteBytes = readFileSync(remoteArchive);
+    remoteHash = createHash('sha256').update(remoteBytes).digest('hex');
+    remoteManifest = `${JSON.stringify({
+      product: 'SPECTRE',
+      version: remoteVersion,
+      release_tag: `v${remoteVersion}`,
+      release_url: `https://github.com/Geeboh/SPECTRE/releases/tag/v${remoteVersion}`,
+      status: 'qualified-stable', release_type: 'stable', platform: 'Linux x86-64',
+      source_commit: 'a'.repeat(40), artifact_code_commit: 'b'.repeat(40), artifact_code_tree: 'c'.repeat(40),
+      artifact: { size_bytes: remoteBytes.length, sha256: remoteHash, package_manifest_version: remoteVersion, package_lock_version: remoteVersion, cli_version: remoteVersion },
+    }, null, 2)}\n`;
+    const remoteSidecar = `${remoteHash}  ${remoteArchiveName}\n`;
+    const assetFromBytes = (name, bytes) => ({
+      name, size: bytes.length, digest: `sha256:${createHash('sha256').update(bytes).digest('hex')}`,
+      browser_download_url: `https://github.com/Geeboh/SPECTRE/releases/download/v${remoteVersion}/${encodeURIComponent(name)}`,
+    });
+    const validRelease = {
+      id: 504, url: 'https://api.github.com/repos/Geeboh/SPECTRE/releases/504',
+      html_url: `https://github.com/Geeboh/SPECTRE/releases/tag/v${remoteVersion}`,
+      tag_name: `v${remoteVersion}`, draft: false, prerelease: false,
+      assets: [
+        assetFromBytes('release-manifest.json', Buffer.from(remoteManifest)),
+        assetFromBytes(remoteArchiveName, remoteBytes),
+        assetFromBytes(`${remoteArchiveName}.sha256`, Buffer.from(remoteSidecar)),
+      ],
+    };
     const npmPath = process.env.PATH.split(delimiter).map(directory => join(directory, 'npm')).find(existsSync);
-    assert.ok(npmPath);
     const npmBin = join(root, 'npm-bin');
     mkdirSync(npmBin);
     const npmLog = join(root, 'npm-commands.log');
@@ -260,11 +304,19 @@ fi
     writeFileSync(npmWrapper, `#!/bin/sh\nprintf '%s\\n' "$*" >> "$SPECTRE_TEST_NPM_LOG"\nexec ${JSON.stringify(npmPath)} "$@"\n`);
     chmodSync(npmWrapper, 0o700);
     const updateEnv = { ...env, PATH: `${npmBin}${delimiter}${env.PATH}`, SPECTRE_TEST_NPM_LOG: npmLog, SPECTRE_TEST_NPM_BIN: npmBin, SPECTRE_INTERNAL_UPDATE_HANDOFF: '1' };
+    const remoteUpdateEnv = {
+      ...updateEnv,
+      NODE_OPTIONS: releaseMockOptions,
+      SPECTRE_TEST_RELEASE_JSON: JSON.stringify([validRelease]),
+      SPECTRE_TEST_RELEASE_MANIFEST: remoteManifest,
+      SPECTRE_TEST_RELEASE_SIDECAR: remoteSidecar,
+      SPECTRE_TEST_RELEASE_ARCHIVE_PATH: remoteArchive,
+    };
     const incompatibleSource = join(root, 'incompatible-source');
     mkdirSync(join(incompatibleSource, 'bin'), { recursive: true });
     const incompatibleManifest = JSON.parse(readFileSync(join(updateSource, 'package.json'), 'utf8'));
-    incompatibleManifest.version = '3.0.0-rc.5';
-    incompatibleManifest.spectre.updateContract.minimumLauncherVersion = '3.0.0-rc.5';
+    incompatibleManifest.version = '3.0.2';
+    incompatibleManifest.spectre.updateContract.minimumLauncherVersion = '3.0.2';
     const incompatibleLock = JSON.parse(readFileSync(join(updateSource, 'package-lock.json'), 'utf8'));
     incompatibleLock.version = incompatibleManifest.version;
     incompatibleLock.packages[''].version = incompatibleManifest.version;
@@ -277,7 +329,7 @@ fi
       cwd: consumer, env, encoding: 'utf8', timeout: 30_000, maxBuffer: 1024 * 1024,
     });
     assert.notEqual(incompatibleInstall.status, 0);
-    assert.match(incompatibleInstall.stderr, /requires SPECTRE launcher 3\.0\.0-rc\.5 or later/);
+    assert.match(incompatibleInstall.stderr, /requires SPECTRE launcher 3\.0\.2 or later/);
     assert.deepEqual(readdirSync(generations).filter(name => !name.startsWith('.')), [roots[0]]);
     const brokenSource = join(root, 'broken-source');
     cpSync(updateSource, brokenSource, { recursive: true });
@@ -304,17 +356,18 @@ fi
     });
     assert.equal(interruptedUpdate.status, 86, interruptedUpdate.stderr || interruptedUpdate.stdout);
     assert.equal(existsSync(join(state, 'spectre', 'lifecycle-journal.json')), true);
-    const retriedUpdate = spawnSync(publicLauncher, ['update', '--source', updateSource, '--channel', 'prerelease'], {
-      cwd: consumer, env: updateEnv, encoding: 'utf8', timeout: 300_000, maxBuffer: 4 * 1024 * 1024,
+    const retriedUpdate = spawnSync(publicLauncher, ['update', '--version', remoteVersion, '--channel', 'stable', '--json'], {
+      cwd: consumer, env: remoteUpdateEnv, encoding: 'utf8', timeout: 300_000, maxBuffer: 4 * 1024 * 1024,
     });
     assert.equal(retriedUpdate.status, 0, retriedUpdate.stderr || retriedUpdate.stdout);
     assert.match(readFileSync(npmLog, 'utf8'), /ci --omit=dev --ignore-scripts --prefer-offline/);
     assert.match(readFileSync(join(state, 'spectre', 'lifecycle-history.jsonl'), 'utf8'), /incoming_lifecycle_handoff_verified/);
-    assert.equal(existsSync(join(state, 'spectre', 'lifecycle-journal.json')), false);
+    assert.equal(existsSync(join(state, 'spectre', 'lifecycle-journal.json')), false, `journal remains after retry; manifest=${JSON.stringify(JSON.parse(readFileSync(lifecycleManifest, 'utf8')))}; output=${retriedUpdate.stdout}\n${retriedUpdate.stderr}`);
     const installedAfterUpdate = JSON.parse(readFileSync(join(state, 'spectre', 'lifecycle.json'), 'utf8'));
     assert.equal(installedAfterUpdate.version, JSON.parse(readFileSync(join(updateSource, 'package.json'), 'utf8')).version);
     assert.notEqual(installedAfterUpdate.installRoot, installRoot);
-    assert.equal(installedAfterUpdate.updateChannel, 'prerelease');
+    assert.equal(installedAfterUpdate.integrationMode, 'standalone');
+    assert.equal(installedAfterUpdate.updateChannel, 'stable');
     assert.deepEqual(readFileSync(configFile), originalConfig);
     const reopened = new PersistentStore(stateDb);
     assert.deepEqual(reopened.get('session', 'upgrade-fixture'), { session_id: 'upgrade-fixture', state: 'preserved' });
@@ -326,7 +379,7 @@ fi
       cwd: consumer, env: updateEnv, encoding: 'utf8', timeout: 120_000, maxBuffer: 4 * 1024 * 1024,
     });
     assert.equal(repeatedUpdate.status, 0, repeatedUpdate.stderr || repeatedUpdate.stdout);
-    assert.equal(JSON.parse(readFileSync(join(state, 'spectre', 'lifecycle.json'), 'utf8')).updateChannel, 'prerelease');
+    assert.equal(JSON.parse(readFileSync(join(state, 'spectre', 'lifecycle.json'), 'utf8')).updateChannel, 'stable');
     const stableTransition = spawnSync(publicLauncher, ['update', '--source', updateSource, '--channel', 'stable'], {
       cwd: consumer, env: updateEnv, encoding: 'utf8', timeout: 120_000, maxBuffer: 4 * 1024 * 1024,
     });
@@ -334,6 +387,24 @@ fi
     assert.equal(JSON.parse(readFileSync(join(state, 'spectre', 'lifecycle.json'), 'utf8')).updateChannel, 'stable');
     assert.equal(readdirSync(generations).filter(name => !name.startsWith('.')).length, generationCount);
     assert.equal(readdirSync(generations).filter(name => !name.startsWith('.')).length, generationCount);
+    const beforeRollback = JSON.parse(readFileSync(lifecycleManifest, 'utf8'));
+    assert.equal(beforeRollback.version, remoteVersion);
+    const rollback = spawnSync(publicLauncher, ['rollback', '--json'], {
+      cwd: consumer, env: updateEnv, encoding: 'utf8', timeout: 300_000, maxBuffer: 4 * 1024 * 1024,
+    });
+    assert.equal(rollback.status, 0, rollback.stderr || rollback.stdout);
+    const rollbackReport = JSON.parse(rollback.stdout);
+    const rolledBack = JSON.parse(readFileSync(lifecycleManifest, 'utf8'));
+    assert.equal(rollbackReport.rolledBack, true);
+    assert.equal(rollbackReport.fromVersion, remoteVersion);
+    assert.equal(rolledBack.version, '3.0.0');
+    assert.equal(rolledBack.rollbackTarget, null);
+    assert.notEqual(rolledBack.installRoot, beforeRollback.installRoot);
+    assert.equal(rolledBack.integrationMode, 'standalone');
+    assert.deepEqual(readFileSync(configFile), originalConfig);
+    const restoredStore = new PersistentStore(stateDb);
+    assert.deepEqual(restoredStore.get('session', 'upgrade-fixture'), { session_id: 'upgrade-fixture', state: 'preserved' });
+    restoredStore.close();
     const removed = spawnSync(publicLauncher, ['uninstall', '--keep-data'], {
       cwd: consumer, env, encoding: 'utf8', timeout: 120_000, maxBuffer: 4 * 1024 * 1024,
     });

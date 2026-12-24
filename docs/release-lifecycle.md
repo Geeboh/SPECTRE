@@ -108,3 +108,16 @@ Final local archive: `/tmp/spectre-qualification-20261221/spectre-3.0.0-rc.3-lin
 Source verification: `npm test` 194 total, 193 passed, 0 failed, 1 skipped; `npm run live-lab:test` 3/3 passed. OMP 19.8.6 plugin doctor and `render-system` confirmed `spectre_manage` and `spectre_lab`. S0/S1/S2 passed; S3 was not run. No model-backed S3 test is required by the existing lifecycle contract.
 
 Only Linux x86-64 is qualified. Other platforms and cross-device LAN behavior remain unqualified. The artifact and `v3.0.0-rc.3` tag remain unpublished.
+
+## GA source qualification before publication (2026-12-24)
+
+The stable candidate is still unpublished. This section records source-level evidence, not public GA artifact qualification.
+
+- `npm test` passed: 240 tests, 240 passed, zero failed, zero skipped. The run enabled the real RC3 acquisition and managed-Node bootstrap cases with `SPECTRE_REAL_RELEASE_EVIDENCE_DIR` and `SPECTRE_TEST_NODE_BOOTSTRAP=1`.
+- `npm run live-lab:test` passed: 3 Chromium tests.
+- The release updater acquired the actual public RC3 archive and verified SHA-256 `cb8848827949817f331643af105b915c0dee7a0ec5553c236f8b9770a9637ad2`.
+- The end-to-end lifecycle regression exercised automatic release selection/download, staged dependency provisioning, interrupted-journal recovery, activation rollback, explicit `spectre rollback`, configuration/SQLite preservation, repeat install and data-preserving uninstall.
+- An independent review found an unsafe journal generation-path check. Recovery now validates owned generation IDs; the regression confirms an unowned generation directory remains untouched.
+- Installed public RC4 reports no compatible higher stable release. Actual RC4-to-GA public acquisition, activation, rollback and post-publication verification remain pending.
+
+Public artifact identities, merged source identity, actual GA bootstrap, and actual RC4-to-GA evidence belong in the post-publication release record.

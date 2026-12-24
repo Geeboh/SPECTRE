@@ -4,6 +4,8 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { test } from 'node:test';
+import { PersistentStore } from '../src/storage.mjs';
+import { assertNoActiveLiveLabWork } from '../bin/spectre-lifecycle.mjs';
 
 const root = resolve(import.meta.dirname, '..');
 const spectre = resolve(root, 'bin/spectre.mjs');
@@ -85,11 +87,11 @@ test('public update rejects incompatible candidates before lifecycle state chang
     assert.match(platform.stderr, /no compatible SPECTRE update contract/);
 
     manifest.spectre.updateContract.platform = 'linux-x64';
-    manifest.spectre.updateContract.minimumLauncherVersion = '3.0.0-rc.5';
+    manifest.spectre.updateContract.minimumLauncherVersion = '3.0.1';
     writeFileSync(join(source, 'package.json'), JSON.stringify(manifest));
     const launcher = run(dir, ['update', '--source', source], env);
     assert.notEqual(launcher.status, 0);
-    assert.match(launcher.stderr, /requires SPECTRE launcher 3\.0\.0-rc\.5 or later/);
+    assert.match(launcher.stderr, /requires SPECTRE launcher 3\.0\.1 or later/);
     assert.equal(existsSync(join(dir, 'state', 'spectre', 'lifecycle.json')), false);
     manifest.spectre.updateContract.minimumLauncherVersion = '3.0.0-rc.4';
     writeFileSync(join(source, 'package.json'), JSON.stringify(manifest));
@@ -126,4 +128,52 @@ test('keep-data uninstall retains data and purge needs exact confirmation', () =
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('recovery refuses unowned generation paths without removing them', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'spectre-journal-owner-'));
+  const home = join(dir, 'home');
+  const dataHome = join(dir, 'data');
+  const stateHome = join(dir, 'state');
+  const generations = join(dataHome, 'spectre', 'generations');
+  const foreign = join(generations, 'foreign-generation');
+  mkdirSync(foreign, { recursive: true });
+  writeFileSync(join(foreign, '.spectre-generation.json'), JSON.stringify({ name: 'omp-spectre', generation: 'foreign-generation' }));
+  const stateDir = join(stateHome, 'spectre');
+  mkdirSync(stateDir, { recursive: true });
+  writeFileSync(join(stateDir, 'lifecycle-journal.json'), JSON.stringify({
+    name: 'omp-spectre',
+    oldRoot: null,
+    newRoot: foreign,
+    oldIntegrationMode: null,
+    newIntegrationMode: 'standalone',
+  }));
+  try {
+    const result = run(dir, ['install', '--source', root], { HOME: home, XDG_CONFIG_HOME: join(dir, 'config'), XDG_DATA_HOME: dataHome, XDG_STATE_HOME: stateHome });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /SPECTRE lifecycle journal path is invalid/);
+    assert.equal(existsSync(foreign), true);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('lifecycle defers update and uninstall while browser sessions or workflows are active', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'spectre-live-gate-'));
+  const databasePath = join(dir, 'state.db');
+  try {
+    const store = new PersistentStore(databasePath);
+    store.put('session', 'live-session', { session_id: 'live-session', state: 'ready' });
+    store.put('lab_workflow', 'active-workflow', { workflow_id: 'active-workflow', state: 'reviewer_review' });
+    store.close();
+    const activity = { instances: [{ dataPath: databasePath }] };
+    assert.throws(() => assertNoActiveLiveLabWork(activity, 'update'), /update deferred:.*browser session or Live Lab workflow is active/);
+    assert.throws(() => assertNoActiveLiveLabWork(activity, 'uninstall'), /uninstall deferred:.*browser session or Live Lab workflow is active/);
+    const closed = new PersistentStore(databasePath);
+    closed.put('session', 'live-session', { session_id: 'live-session', state: 'closed' });
+    closed.put('lab_workflow', 'active-workflow', { workflow_id: 'active-workflow', state: 'accepted' });
+    closed.close();
+    assert.doesNotThrow(() => assertNoActiveLiveLabWork(activity, 'update'));
+    const unreadable = join(dir, 'unreadable.db');
+    writeFileSync(unreadable, 'not a SQLite database');
+    assert.throws(() => assertNoActiveLiveLabWork({ instances: [{ dataPath: unreadable }] }, 'update'), /update deferred: cannot verify/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

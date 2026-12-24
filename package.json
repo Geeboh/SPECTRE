@@ -1,6 +1,6 @@
 {
   "name": "omp-spectre",
-  "version": "3.0.0-rc.4",
+"version": "3.0.0",
   "private": true,
   "license": "MIT",
   "description": "SPECTRE browser QA and live design lab for OMP",
@@ -17,8 +17,12 @@
     "src",
     "bin",
     "skills/spectre",
-    "docs/release-3.0.0-rc.3.md",
-    "docs/release-3.0.0-rc.4.md",
+  "docs/release-3.0.0.md",
+  "docs/release-3.0.0-rc.3.md",
+  "docs/release-3.0.0-rc.4.md",
+  "docs/rfcs",
+  "docs/release-lifecycle.md",
+  "CHANGELOG.md",
     "README.md",
     "AGENTS.snippet.md",
     "scripts/diagnose-install.mjs",
@@ -36,7 +40,7 @@
    "platform": "linux-x64",
    "requiredNodeMajor": 24,
    "lockfileVersion": 3,
-   "packageLockSha512": "5ce7f5854f649df3b10e9f9423e72286210059fd1efdd621d953b76ca5489408a30990497400ebb1e9ed9e799231436837d3dca20f841a3daa2d13015560a47f",
+      "packageLockSha512": "6e61cb941209f79885d9d9799707874d449862b3f8bccd7f99e9fc7f3539ffeb47fab7939708964f9263dde7a5905c68c77b381f47c564b15770b1c12ce71cd0",
    "provenance": "npm-pack-sha512",
    "entrypoint": "bin/spectre.mjs"
   }

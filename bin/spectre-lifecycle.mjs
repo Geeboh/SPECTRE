@@ -721,11 +721,37 @@ function registeredRoot(inventory) {
   try { return realpathSync(rows[0].path); } catch { fail('SPECTRE OMP registration path is unavailable'); }
 }
 
+function isOwnedGenerationId(value) {
+  return typeof value === 'string' && /^\d+-[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(value);
+}
+
+function isOwnedGenerationRoot(roots, value) {
+  if (typeof value !== 'string' || !value.startsWith(`${roots.generations}/`)) return false;
+  const generation = value.slice(roots.generations.length + 1);
+  return isOwnedGenerationId(generation) && value === join(roots.generations, generation);
+}
+
 function validateOwnedManifest(roots, manifest) {
-  if (manifest.name !== PLUGIN_NAME || typeof manifest.generation !== 'string' || manifest.installRoot !== join(roots.generations, manifest.generation) ||
+  if (manifest.name !== PLUGIN_NAME || !isOwnedGenerationId(manifest.generation) || manifest.installRoot !== join(roots.generations, manifest.generation) ||
       (manifest.integrationMode !== undefined && !['standalone', 'registered'].includes(manifest.integrationMode)) ||
       (manifest.updateChannel !== undefined && !['stable', 'prerelease'].includes(manifest.updateChannel))) fail('SPECTRE lifecycle manifest is invalid; refusing mutation');
   if (manifest.packageSha256 !== undefined && !/^[a-f0-9]{64}$/.test(manifest.packageSha256)) fail('SPECTRE package ownership record is invalid; refusing mutation');
+  if (manifest.generations !== undefined &&
+      (!Array.isArray(manifest.generations) || new Set(manifest.generations).size !== manifest.generations.length ||
+       !manifest.generations.includes(manifest.installRoot) || manifest.generations.some(path => !isOwnedGenerationRoot(roots, path)))) {
+    fail('SPECTRE generation ownership record is invalid; refusing mutation');
+  }
+  const rollbackTarget = manifest.rollbackTarget;
+  if (rollbackTarget !== undefined && rollbackTarget !== null &&
+      (rollbackTarget.schemaVersion !== 1 || !isOwnedGenerationId(rollbackTarget.generation) ||
+       !isOwnedGenerationRoot(roots, rollbackTarget.installRoot) || !Array.isArray(manifest.generations) ||
+       !manifest.generations.includes(rollbackTarget.installRoot) || rollbackTarget.generation === manifest.generation ||
+       !versionTuple(rollbackTarget.version) || compareSemver(rollbackTarget.version, manifest.version) > 0 ||
+       !/^[a-f0-9]{64}$/.test(rollbackTarget.packageSha256 ?? '') ||
+       !['standalone', 'registered'].includes(rollbackTarget.integrationMode) ||
+       !['stable', 'prerelease'].includes(rollbackTarget.updateChannel))) {
+    fail('SPECTRE rollback receipt is invalid; refusing mutation');
+  }
   if (manifest.browserCache !== undefined) {
     const cache = manifest.browserCache;
     if (!cache || cache.schemaVersion !== 1 || cache.name !== PLUGIN_NAME || cache.resource !== 'playwright-browser-cache' ||
@@ -993,7 +1019,7 @@ function recoverLegacyMigration(roots, journal) {
       typeof journal.legacyPath !== 'string' || !isAbsolute(journal.legacyPath) ||
       typeof journal.backup !== 'string' || dirname(journal.backup) !== backupRoot || journal.backup !== resolve(journal.backup) ||
       !/^[a-f0-9]{64}$/.test(journal.backupDigest) ||
-      typeof journal.newRoot !== 'string' || journal.newRoot !== join(roots.generations, basename(journal.newRoot)) ||
+      typeof journal.newRoot !== 'string' || !isOwnedGenerationRoot(roots, journal.newRoot) ||
       (journal.launcher !== undefined && (!journal.launcher || journal.launcher.path !== launcherPath() ||
         !/^[a-f0-9]{64}$/.test(journal.launcher.sha256) || typeof journal.launcher.nodePath !== 'string' ||
         !isAbsolute(journal.launcher.nodePath)))) fail('legacy migration journal is invalid; refusing recovery');
@@ -1043,8 +1069,8 @@ function recoverLifecycle(roots) {
   }
   for (const path of [journal.oldRoot, journal.newRoot]) {
     if (path === null) continue;
-    const generation = path.split('/').at(-1);
-    if (!generation || path !== join(roots.generations, generation)) fail('SPECTRE lifecycle journal path is invalid');
+    if (!isOwnedGenerationRoot(roots, path)) fail('SPECTRE lifecycle journal path is invalid');
+    const generation = basename(path);
     if (!statOrNull(path)) {
       if (path === journal.oldRoot) fail('SPECTRE previous generation is missing; refusing recovery');
       continue;
@@ -1161,7 +1187,7 @@ async function persistUpdateChannel(state, channel) {
   await withServiceUpdateGate(async () => {
     const activity = await inspectServiceInstances();
     if (activity.unfenced.length) fail('update deferred: an unfenced SPECTRE service process is running');
-    if (activity.instances.some(instance => hasActiveLabWorkflow(instance.dataPath))) fail('update deferred: a Live Lab workflow is active');
+      assertNoActiveLiveLabWork(activity, 'update');
     if (activity.instances.length) fail('update deferred: a SPECTRE service is running');
     const current = currentInstall(state.roots, state.inventory);
     if (!current || current.generation !== state.manifest.generation) fail('SPECTRE installation changed during update-channel selection');
@@ -1187,19 +1213,23 @@ async function updateFromGitHub(options, checkOnly = false) {
   let incomingHandoffStarted = false;
   try {
     const releases = await fetchReleaseList({ signal: controller.signal });
-    const candidate = selectRelease(releases, { channel, currentVersion: state.manifest.version, platform: `${process.platform}-${process.arch}` });
+    const candidate = selectRelease(releases, { channel, currentVersion: state.manifest.version, platform: `${process.platform}-${process.arch}`, targetVersion: options.version });
+    const noCandidateReason = options.version
+      ? `requested ${channel} release ${options.version} is not available or is not newer`
+      : `no compatible higher ${channel} SPECTRE release is published`;
     if (checkOnly) return {
       ready: Boolean(candidate),
       version: state.manifest.version,
       channel,
       candidateVersion: candidate?.version ?? null,
-      reason: candidate ? `newer ${channel} release ${candidate.version} is available` : `no compatible higher ${channel} SPECTRE release is published`,
+      requestedVersion: options.version ?? null,
+      reason: candidate ? `newer ${channel} release ${candidate.version} is available` : noCandidateReason,
     };
     if (!candidate) {
       const channelChanged = options.channel !== undefined && options.channel !== null &&
         (state.manifest.updateChannel ?? 'stable') !== channel;
       if (channelChanged) await persistUpdateChannel(state, channel);
-      return { ready: false, updated: false, version: state.manifest.version, channel, channelChanged, reason: `no compatible higher ${channel} SPECTRE release is published` };
+      return { ready: false, updated: false, version: state.manifest.version, channel, channelChanged, requestedVersion: options.version ?? null, reason: noCandidateReason };
     }
     temporary = mkdtempSync(join(tmpdir(), 'spectre-release-'));
     const acquired = await downloadReleaseCandidate(candidate, temporary, { signal: controller.signal });
@@ -1309,16 +1339,22 @@ function stagePackage(artifact, destination, expectedVersion, generation) {
   };
 }
 
-function hasActiveLabWorkflow(dataPath) {
-  if (!statOrNull(dataPath)?.isFile()) return false;
-  let database;
-  try {
-    database = new DatabaseSync(dataPath, { readOnly: true, timeout: 1000 });
-    return Boolean(database.prepare("SELECT 1 FROM records WHERE kind = 'lab_workflow' AND json_extract(payload, '$.state') IN ('planning', 'candidate_work', 'reviewer_review', 'integrator_acceptance') LIMIT 1").get());
-  } catch {
-    return false;
-  } finally {
-    database?.close();
+export function assertNoActiveLiveLabWork(activity, operation = 'update') {
+  for (const instance of activity.instances) {
+    const dataPath = instance.dataPath;
+    let info;
+    try { info = typeof dataPath === 'string' ? lstatSync(dataPath) : null; } catch {}
+    if (!info?.isFile() || info.isSymbolicLink()) fail(`${operation} deferred: cannot verify active SPECTRE browser-session state`);
+    let database;
+    let active = null;
+    try {
+      database = new DatabaseSync(dataPath, { readOnly: true, timeout: 1_000 });
+      active = Boolean(database.prepare("SELECT 1 FROM records WHERE kind = 'session' AND json_extract(payload, '$.state') IN ('created', 'starting', 'ready', 'busy', 'closing') LIMIT 1").get()) ||
+        Boolean(database.prepare("SELECT 1 FROM records WHERE kind = 'lab_workflow' AND json_extract(payload, '$.state') IN ('planning', 'candidate_work', 'reviewer_review', 'integrator_acceptance') LIMIT 1").get());
+    } catch { active = null; }
+    try { database?.close(); } catch { active = null; }
+    if (active === null) fail(`${operation} deferred: cannot verify active SPECTRE browser-session state`);
+    if (active) fail(`${operation} deferred: a SPECTRE browser session or Live Lab workflow is active`);
   }
 }
 
@@ -1359,7 +1395,8 @@ function activateLegacyMigration(roots, legacy, installRoot, generation, package
     throw error;
   }
 }
-async function lifecycleInstall(sourceValue, updating, authorizeLegacyPath = null, requestedUpdateChannel = null) {
+async function lifecycleInstall(sourceValue, updating, authorizeLegacyPath = null, requestedUpdateChannel = null, rollback = null) {
+  const explicitInstall = !updating;
   const packageInfo = readPackage(sourceValue);
   const roots = lifecycleRoots();
   verifyLifecycleRoots(roots);
@@ -1367,7 +1404,7 @@ async function lifecycleInstall(sourceValue, updating, authorizeLegacyPath = nul
     await withServiceUpdateGate(async () => {
       const activity = await inspectServiceInstances();
       if (activity.unfenced.length) fail('update deferred: an unfenced SPECTRE service process is running');
-      if (activity.instances.some(instance => hasActiveLabWorkflow(instance.dataPath))) fail('update deferred: a Live Lab workflow is active');
+      assertNoActiveLiveLabWork(activity, 'update');
       if (activity.instances.length) fail('update deferred: a SPECTRE service is running');
       recoverLifecycle(roots);
     });
@@ -1376,12 +1413,14 @@ async function lifecycleInstall(sourceValue, updating, authorizeLegacyPath = nul
   const previous = currentInstall(roots, inventory);
   if (previous) {
     updating = true;
-    verifyNoDowngrade(packageInfo.version, previous.version);
+    if (rollback) {
+      if (previous.generation !== rollback.fromGeneration) fail('SPECTRE installation changed before rollback could activate');
+    } else verifyNoDowngrade(packageInfo.version, previous.version);
   }
   const updateChannel = requestedUpdateChannel ?? previous?.updateChannel ?? 'stable';
   if (!['stable', 'prerelease'].includes(updateChannel)) fail('SPECTRE update channel must be stable or prerelease');
   if (updating) validateUpdateCompatibility(packageInfo);
-  const targetIntegrationMode = inventory === null ? 'standalone' : 'registered';
+  const targetIntegrationMode = rollback?.target.integrationMode ?? (previous && !explicitInstall ? integrationMode(previous) : inventory === null ? 'standalone' : 'registered');
   const pendingLegacy = inventory && !updating && !previous ? legacyRegistration(inventory) : null;
   if (pendingLegacy && !authorizeLegacyPath) fail(`legacy install found at ${pendingLegacy.path}; preserve it or pass --authorize-legacy-path ${pendingLegacy.path} to migrate this exact registration`);
   if (pendingLegacy) {
@@ -1395,7 +1434,7 @@ async function lifecycleInstall(sourceValue, updating, authorizeLegacyPath = nul
   if (!updating && previous && previous.version !== packageInfo.version) fail('SPECTRE is already installed; use update --source');
   const source = packageInfo.source;
   const generationsRoot = resolve(roots.generations);
-  if (source === generationsRoot || source.startsWith(`${generationsRoot}/`) || generationsRoot.startsWith(`${source}/`)) fail('--source must not overlap the SPECTRE install root');
+  if (!rollback && (source === generationsRoot || source.startsWith(`${generationsRoot}/`) || generationsRoot.startsWith(`${source}/`))) fail('--source must not overlap the SPECTRE install root');
   mkdirSync(roots.generations, { recursive: true });
   mkdirSync(dirname(roots.manifest), { recursive: true });
   const generation = `${Date.now()}-${randomUUID()}`;
@@ -1408,6 +1447,7 @@ async function lifecycleInstall(sourceValue, updating, authorizeLegacyPath = nul
   let browserCache;
   try {
     artifact = packPackage(source, packageInfo.version, packDirectory);
+    if (rollback && artifact.sha256 !== rollback.target.packageSha256) fail('previous SPECTRE generation does not match its rollback receipt');
     if (previous?.integrationMode === targetIntegrationMode && previous?.version === packageInfo.version && previous.packageSha256 === artifact.sha256) {
       if (!statOrNull(launcher.record.path)) writeLauncher(launcher);
       verifyLauncher(launcher.record);
@@ -1469,7 +1509,21 @@ async function lifecycleInstall(sourceValue, updating, authorizeLegacyPath = nul
         verifyLauncher(launcher.record);
         if (targetIntegrationMode === 'standalone' && process.env.SPECTRE_STANDALONE_INSTALL !== '1' && ompInventory({ allowMissing: true }) !== null) fail('OMP became available during standalone activation; refusing to commit an unregistered installation');
         const generations = [...new Set([...(previous?.generations ?? (previous ? [previous.installRoot] : [])), installRoot])];
-        atomicJson(roots.manifest, { name: PLUGIN_NAME, integrationMode: targetIntegrationMode, updateChannel, generation, installRoot, generations, version: packageInfo.version, packageSha256: artifact.sha256, cli: launcher.record, browserSmoke, selfTest, browserCache: { ...browserCache, path: join(installRoot, browserCache.relativePath) }, ...(stateMigration ? { stateMigration: { transactionId: stateMigration.transactionId, schemaVersion: stateMigration.targetVersion, digest: stateMigration.stagedIdentity.sha256 } } : {}) });
+        const rollbackTarget = previous && compareSemver(previous.version, packageInfo.version) <= 0 && /^[a-f0-9]{64}$/.test(previous.packageSha256 ?? '') ? {
+          schemaVersion: 1,
+          generation: previous.generation,
+          installRoot: previous.installRoot,
+          version: previous.version,
+          packageSha256: previous.packageSha256,
+          integrationMode: integrationMode(previous),
+          updateChannel: previous.updateChannel ?? 'stable',
+        } : null;
+        atomicJson(roots.manifest, {
+          name: PLUGIN_NAME, integrationMode: targetIntegrationMode, updateChannel, generation, installRoot, generations,
+          version: packageInfo.version, packageSha256: artifact.sha256, rollbackTarget, cli: launcher.record,
+          browserSmoke, selfTest, browserCache: { ...browserCache, path: join(installRoot, browserCache.relativePath) },
+          ...(stateMigration ? { stateMigration: { transactionId: stateMigration.transactionId, schemaVersion: stateMigration.targetVersion, digest: stateMigration.stagedIdentity.sha256 } } : {}),
+        });
         if (stateMigration) {
           recoverStateMigration(stateMigration, true);
           cleanupStateMigration(stateMigration);
@@ -1490,7 +1544,7 @@ async function lifecycleInstall(sourceValue, updating, authorizeLegacyPath = nul
     return await withServiceUpdateGate(async () => {
       const activity = await inspectServiceInstances();
       if (activity.unfenced.length) fail('update deferred: an unfenced SPECTRE service process is running');
-      if (activity.instances.some(instance => hasActiveLabWorkflow(instance.dataPath))) fail('update deferred: a Live Lab workflow is active');
+      assertNoActiveLiveLabWork(activity, 'update');
       if (activity.instances.length) fail('update deferred: a SPECTRE service is running');
       return activate();
     });
@@ -1501,17 +1555,40 @@ async function lifecycleInstall(sourceValue, updating, authorizeLegacyPath = nul
 }
 
 
+async function lifecycleRollback() {
+  const roots = lifecycleRoots();
+  verifyLifecycleRoots(roots);
+  const current = currentInstall(roots, ompInventory({ allowMissing: true }));
+  if (!current) fail('SPECTRE is not installed; rollback is unavailable');
+  const target = current.rollbackTarget;
+  if (!target || !current.generations?.includes(target.installRoot)) fail('no previous verified SPECTRE generation is available for rollback');
+  let marker;
+  try {
+    const info = lstatSync(target.installRoot);
+    if (!info.isDirectory() || info.isSymbolicLink() || realpathSync(target.installRoot) !== target.installRoot) throw new Error();
+    marker = readJson(join(target.installRoot, '.spectre-generation.json'), 'previous SPECTRE generation marker');
+  } catch { fail('previous SPECTRE generation is missing or unsafe; refusing rollback'); }
+  if (marker.name !== PLUGIN_NAME || marker.generation !== target.generation || marker.version !== target.version) {
+    fail('previous SPECTRE generation marker does not match its rollback receipt');
+  }
+  const result = await lifecycleInstall(target.installRoot, true, null, target.updateChannel, {
+    fromGeneration: current.generation,
+    target,
+  });
+  return { ...result, rolledBack: true, fromVersion: current.version };
+}
+
 function parseArgs(args) {
-  const command = ['install', 'update', 'uninstall'].includes(args[0]) ? args[0] : null;
+  const command = ['install', 'update', 'rollback', 'uninstall'].includes(args[0]) ? args[0] : null;
   const start = command ? 1 : 0;
-  const options = { command, json: false, check: false, apply: false, source: null, target: null, mode: null, data: null, confirmation: null, authorizeLegacyPath: null, internalHandoff: null, channel: null };
+  const options = { command, json: false, check: false, apply: false, source: null, target: null, mode: null, data: null, confirmation: null, authorizeLegacyPath: null, internalHandoff: null, channel: null, version: null };
   for (let index = start; index < args.length; index++) {
     const arg = args[index];
     if (arg === '--json') { if (options.json) fail('duplicate option --json'); options.json = true; continue; }
     if (arg === '--check') { if (options.check) fail('duplicate option --check'); options.check = true; continue; }
     if (arg === '--apply') { if (options.apply) fail('duplicate option --apply'); options.apply = true; continue; }
     if (arg === '--keep-data' || arg === '--purge') { if (options.mode) fail('choose exactly one uninstall mode'); options.mode = arg === '--purge' ? 'purge-data' : 'keep-data'; continue; }
-    if (['--source', '--target', '--data', '--confirm', '--confirmation', '--authorize-legacy-path', '--internal-update-handoff', '--channel'].includes(arg)) {
+    if (['--source', '--target', '--data', '--confirm', '--confirmation', '--authorize-legacy-path', '--internal-update-handoff', '--channel', '--version'].includes(arg)) {
       const key = arg === '--confirm' || arg === '--confirmation' ? 'confirmation' : arg === '--authorize-legacy-path' ? 'authorizeLegacyPath' : arg === '--internal-update-handoff' ? 'internalHandoff' : arg.slice(2);
       if (options[key] !== null) fail(`duplicate option ${arg}`);
       const value = args[++index];
@@ -1527,20 +1604,22 @@ function parseArgs(args) {
 
 async function executeCli(options) {
   if (options.help) {
-    console.log('Usage: spectre install --source <local-package-dir> [--channel stable|prerelease] [--authorize-legacy-path <exact-path>]\n       spectre update [--channel stable|prerelease] [--check] [--json]\n       spectre update --source <local-package-dir> [--channel stable|prerelease]\n       spectre uninstall [--keep-data]\n       spectre uninstall --purge --confirm \"PURGE SPECTRE DATA\"');
+    console.log('Usage: spectre install --source <local-package-dir> [--channel stable|prerelease] [--authorize-legacy-path <exact-path>]\n       spectre update [--channel stable|prerelease] [--version VERSION] [--check] [--json]\n       spectre update --source <local-package-dir> [--channel stable|prerelease]\n       spectre rollback\n       spectre uninstall [--keep-data]\n       spectre uninstall --purge --confirm "PURGE SPECTRE DATA"');
     return 0;
   }
   if (options.internalHandoff !== null &&
       (options.command !== 'update' || options.check || options.apply || options.internalHandoff !== process.env.SPECTRE_UPDATE_HANDOFF_NONCE)) {
     fail('invalid internal update handoff');
   }
+  if (options.version !== null && options.command !== 'update') fail('--version is only valid with update');
+  if (options.version !== null && options.source) fail('choose --version or --source for SPECTRE update');
   if (options.channel !== null && !['stable', 'prerelease'].includes(options.channel)) fail('SPECTRE update channel must be stable or prerelease');
   let result;
   if (options.command === 'install') {
     if (!options.source || options.target || options.mode || options.check || options.apply) fail('install requires --source; use --channel or --authorize-legacy-path only with --source');
     result = await lifecycleInstall(options.source, false, options.authorizeLegacyPath, options.channel);
   } else if (options.command === 'update' && options.check && !options.apply && !options.source && !options.target) {
-    if (options.mode || options.authorizeLegacyPath || options.internalHandoff !== null) fail('remote update check accepts only --channel and --json');
+    if (options.mode || options.authorizeLegacyPath || options.internalHandoff !== null) fail('remote update check accepts only --channel, --version and --json');
     result = await updateFromGitHub(options, true);
   } else if (options.command === 'update' && !options.check && !options.apply) {
     if (options.target || options.mode || options.authorizeLegacyPath) fail('update accepts only --source');
@@ -1554,17 +1633,22 @@ async function executeCli(options) {
     if (options.command === 'uninstall' || options.mode || options.authorizeLegacyPath || options.channel || (options.check && options.apply)) fail('choose one update action');
     if (!options.check && !options.apply) fail('update requires --source <local-package-dir>');
     result = options.check ? updateCheck(options) : applyUpdate(options);
+  } else if (options.command === 'rollback') {
+    if (options.source || options.target || options.mode || options.data || options.confirmation || options.authorizeLegacyPath || options.internalHandoff !== null || options.channel || options.version !== null || options.check || options.apply) {
+      fail('rollback accepts only --json');
+    }
+    result = await lifecycleRollback();
   } else if (options.command === 'uninstall' || options.mode) {
     if (options.source || options.target || options.check || options.apply || options.authorizeLegacyPath || options.channel) fail('--source, --target, --check, --apply, --channel and --authorize-legacy-path are only valid for install or update');
     result = await withServiceUpdateGate(async () => {
       const activity = await inspectServiceInstances();
       if (activity.unfenced.length) fail('uninstall deferred: an unfenced SPECTRE service process is running');
-      if (activity.instances.some(instance => hasActiveLabWorkflow(instance.dataPath))) fail('uninstall deferred: a Live Lab workflow is active');
+      assertNoActiveLiveLabWork(activity, 'uninstall');
       if (activity.instances.length) fail('uninstall deferred: a SPECTRE service is running');
       return uninstall({ ...options, mode: options.mode ?? 'keep-data' });
     });
   } else {
-    fail('expected install, update or uninstall command');
+    fail('expected install, update, rollback or uninstall command');
   }
   const checkOnly = options.command === 'update' && options.check && !options.apply;
   if (!checkOnly) {
@@ -1590,6 +1674,7 @@ async function executeCli(options) {
   else if (result.mode === 'keep-data') console.log(`SPECTRE uninstall: data preserved at ${result.data.path}; ${result.pluginRemoved ? 'OMP plugin unregistered' : 'no plugin was removed'}`);
   else if (result.mode === 'purge-data') console.log(`SPECTRE uninstall: data ${result.data.removed ? 'purged' : 'already absent'}; ${result.pluginRemoved ? 'OMP plugin unregistered' : 'no plugin was removed'}`);
   else if (result.migrated) console.log(`SPECTRE installed: ${result.installRoot}; legacy backup=${result.backup}`);
+  else if (result.rolledBack) console.log(`SPECTRE rollback complete: ${result.fromVersion} -> ${result.version}; ${result.installRoot}`);
   else if (result.installed) console.log(`SPECTRE ${result.updated ? 'update' : 'install'} complete: ${result.installRoot}`);
   else console.log(`SPECTRE update applied: ${result.target}; backup=${result.backup}`);
   if (!options.json) for (const resource of result.retained_resources ?? []) {
@@ -1604,7 +1689,7 @@ export async function runCli(args) {
   try {
     return await executeCli(options);
   } catch (error) {
-    if (!error.spectrePrivateDiagnosticOnly && !(options.command === 'update' && options.check && !options.apply) && ['install', 'update', 'uninstall'].includes(options.command)) {
+    if (!error.spectrePrivateDiagnosticOnly && !(options.command === 'update' && options.check && !options.apply) && ['install', 'update', 'rollback', 'uninstall'].includes(options.command)) {
       const deferred = /deferred/i.test(error.message);
       let retained = [];
       let retainedStatus = 'verified';

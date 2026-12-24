@@ -58,7 +58,7 @@ if [[ "$MODE" == plugin ]]; then
   echo 'SPECTRE is installed in standalone mode. OMP plugin commands and tools are unavailable.'
  elif command -v omp >/dev/null; then
   echo 'IMPORTANT: Quit running OMP instances and START A NEW OMP PROCESS to load the new extension.'
-  echo 'In new OMP: /spectre version (must say SPECTRE v3.0.0-rc.4); then /spectre doctor.'
+  echo 'In new OMP: /spectre version (must say SPECTRE v3.0.0); then /spectre doctor.'
  else
   echo 'SPECTRE is installed in standalone mode. OMP plugin commands and tools are unavailable.'
  fi

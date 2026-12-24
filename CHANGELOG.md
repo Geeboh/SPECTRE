@@ -1,22 +1,19 @@
-# SPECTRE 3.0.0-rc.4 candidate — unpublished
+# SPECTRE 3.0.0 — stable release
 
-- Adds shared JavaScript stable/prerelease release discovery and read-only `spectre update --check`. Prerelease tracking scans up to ten 100-entry pages, excludes drafts, uses SemVer ordering, and can move to a newer stable; build metadata is unsupported. A thin shell bootstrap is rendered from `package.json`, pinned to its release tag, and delegates install and RC3 migration to the existing installer lifecycle.
-- Keeps `spectre update --source PATH` for local candidate updates. RC3 remains immutable and requires a one-time install from a verified corrected RC4 package.
-- Intended stable and tag-specific bootstrap URLs are documented in `README.md`; they are not operational until owner-authorized publication and verified release assets.
-- Source regression passed on Linux x86-64 (`npm test`: 234 passed, 2 skipped; Live Lab: 3 passed). The updater acquired the published RC3 archive with SHA-256 `cb8848827949817f331643af105b915c0dee7a0ec5553c236f8b9770a9637ad2`. No higher compatible public SPECTRE 3 release exists; native model-backed OMP invocation remains unverified. This candidate is not a public release.
+- Publishes Linux x86-64 GA with managed Node.js, Playwright, Chromium, native OMP integration, managed QA, and authenticated Live Lab.
+- Adds default-stable GitHub update selection, exact-version updates, transactional activation, verified rollback, and data-preserving uninstall.
+- Includes version-pinned and latest-stable bootstrap paths. Release identity, checksums, lifecycle evidence, and public verification are in `docs/release-3.0.0.md`.
 
-# SPECTRE 3.0.0-rc.3 release candidate
-- Integrates main audit fixes with recovered RC2 implementation; preserves all 16 audited regression cases.
-- Verifies pinned managed Node 26.15.0 while system Node/npm are absent from installer PATH.
-- Verifies actual OMP registration, tool discovery, and model-independent S2; model-backed S3 remains unrun.
-- Qualifies the exact Linux x86-64 RC3 artifact locally; it remains unpublished.
-- No tag or GitHub release exists; archive checksum and qualification evidence are in `docs/release-3.0.0-rc.3.md`.
+# SPECTRE 3.0.0-rc.3 — published prerelease
+- Preserves the RC3 artifact and checksum as historical release evidence.
+- RC3-to-GA migration uses the GA incoming installer; RC3's updater is not used.
+- Native plugin registration was verified. Structured tool-registry introspection remains unsupported by the host, so S2 was not claimed passed; S3 inference was not run.
 
-# SPECTRE 3.0.0-rc.2 release candidate
+# SPECTRE 3.0.0-rc.2 — published prerelease
 
 - Fix public `spectre` launcher creation and verification during legacy migration; recover uncommitted activation without removing modified paths.
 - Verify repeat installation preserves a working public launcher.
-- The candidate remains unpublished; see the RC1 entry for unchanged platform and product limitations.
+- Published prerelease; historical RC1 scope and limitations remain unchanged.
 
 # SPECTRE 3.0.0-rc.1 release candidate
 

@@ -352,6 +352,20 @@ test('version: no project or model required', () => {
   } finally { rmSync(root, { recursive:true, force:true }); }
 });
 
+test('lifecycle help exposes explicit version selection and rollback', () => {
+  const root = mkdtempSync(join(tmpdir(), 'spectre-lifecycle-help-'));
+  try {
+    const result = spawnSync(process.execPath, [resolve(pluginRoot, 'bin/spectre.mjs'), 'update', '--help'], {
+      cwd: root,
+      encoding: 'utf8',
+      env: { ...process.env, HOME: join(root, 'home'), XDG_DATA_HOME: join(root, 'data'), XDG_CONFIG_HOME: join(root, 'config'), XDG_STATE_HOME: join(root, 'state') },
+    });
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+    assert.match(result.stdout, /spectre update .*--version VERSION/);
+    assert.match(result.stdout, /spectre rollback/);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test('SPECTRE install rejects a missing package source without changing isolated state', () => {
   const root = mkdtempSync(join(tmpdir(), 'spectre-install-arguments-'));
   const dataHome = join(root, 'data');
