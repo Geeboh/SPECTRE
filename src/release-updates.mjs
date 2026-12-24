@@ -87,9 +87,11 @@ function validateAssetUrl(asset, tag) {
   return url;
 }
 
-export function selectRelease(releases, { channel = 'stable', currentVersion, platform = 'linux-x64' } = {}) {
+export function selectRelease(releases, { channel = 'stable', currentVersion, platform = 'linux-x64', targetVersion = null } = {}) {
   validateChannel(channel);
   parseVersion(currentVersion) || (() => { throw new Error('installed SPECTRE version is not valid SemVer'); })();
+  const requestedVersion = targetVersion === null ? null : parseVersion(targetVersion);
+  if (targetVersion !== null && !requestedVersion) throw new Error('requested SPECTRE version must be valid SemVer without build metadata');
   if (platform !== 'linux-x64') throw new Error('automatic SPECTRE updates currently support Linux x86-64 only');
   if (!Array.isArray(releases)) throw new Error('GitHub release response is not a list');
   const candidates = [];
@@ -101,7 +103,7 @@ export function selectRelease(releases, { channel = 'stable', currentVersion, pl
     if (channel === 'stable' && release.prerelease) continue;
     const version = parseVersion(release.tag_name);
     if (!version || Boolean(version.prerelease) !== release.prerelease || release.tag_name !== `v${version.source}` ||
-        compareSemver(version.source, currentVersion) <= 0) continue;
+        (requestedVersion && version.source !== requestedVersion.source) || compareSemver(version.source, currentVersion) <= 0) continue;
     if (!Number.isSafeInteger(release.id) || release.url !== `https://api.github.com/repos/Geeboh/SPECTRE/releases/${release.id}` ||
         release.html_url !== `https://github.com/Geeboh/SPECTRE/releases/tag/${encodeURIComponent(release.tag_name)}`) {
       throw new Error(`GitHub SPECTRE release ${release.tag_name} has a noncanonical API or browser URL`);

@@ -10,7 +10,7 @@ const isStatus = command === 'status';
 const isProductDiagnostics = command === 'selftest' || (command === 'doctor' && args.includes('--json'));
 const isDashboard = command === 'dashboard' || command === 'lab';
 const isDataCommand = command === 'backup' || command === 'restore';
-const isLifecycleCommand = command === 'install' || command === 'update' || command === 'uninstall';
+const isLifecycleCommand = command === 'install' || command === 'update' || command === 'rollback' || command === 'uninstall';
 const isServiceRegistryCommand = command === 'service-registry';
 const isEvidenceCommand = command === 'evidence';
 const isBenchmarkCommand = command === 'benchmark';
@@ -20,7 +20,7 @@ if (!isStatus && !isDashboard && !isDataCommand && !isLifecycleCommand && !isSer
   process.exit(2);
 }
 if (command === 'version') {
-  console.log('SPECTRE v3.0.0-rc.4; qa_engine=v3.0.0-rc.4');
+  console.log('SPECTRE v3.0.0; qa_engine=v3.0.0');
   process.exit(0);
 }
 

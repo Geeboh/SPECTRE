@@ -373,7 +373,7 @@ test('asset redirects are restricted to GitHub hosts and request timeout is enfo
 test('acquires the published RC3 release from GitHub', { skip: !process.env.SPECTRE_REAL_RELEASE_EVIDENCE_DIR, timeout: 180_000 }, async () => {
   const destination = mkdtempSync(join(process.env.SPECTRE_REAL_RELEASE_EVIDENCE_DIR, 'rc3-acquisition-'));
   const releases = await fetchReleaseList();
-  const candidate = selectRelease(releases, { channel: 'prerelease', currentVersion: '3.0.0-rc.2' });
+  const candidate = selectRelease(releases, { channel: 'prerelease', currentVersion: '3.0.0-rc.2', targetVersion: '3.0.0-rc.3' });
   assert.equal(candidate?.version, '3.0.0-rc.3');
   const acquired = await downloadReleaseCandidate(candidate, destination);
   assert.equal(JSON.parse(readFileSync(join(acquired.source, 'package.json'))).name, 'omp-spectre');

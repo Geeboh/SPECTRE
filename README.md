@@ -1,8 +1,8 @@
-# SPECTRE 3.0.0-rc.4 — OMP browser QA and Live Lab
+# SPECTRE 3.0.0 — OMP browser QA and Live Lab
 
-> RC4 is a Linux x86-64 prerelease candidate, not stable 3.0.0. Release notes and qualification scope: `docs/release-3.0.0-rc.4.md`.
+> Stable Linux x86-64 release using managed Chromium. RC2, RC3, and RC4 remain historical prereleases.
 
-SPECTRE is an OMP plugin, local browser QA engine and Live Lab. It requires Node.js 24 or later. The current user CLI is `bin/spectre.mjs`; the QA engine is `src/spectre-qa.mjs`.
+SPECTRE is an OMP plugin, local browser QA engine, and Live Lab. Install needs Bash, curl, tar, and sha256sum; the installer provisions managed Node.js, Playwright, and Chromium.
 
 ## Start and verify SPECTRE
 
@@ -34,41 +34,56 @@ Mode A and managed Mode B accept up to five `--click ACCESSIBLE_NAME` steps, eac
 Use native `spectre_lab` `session_open` with an explicitly authorized HTTP(S) target, then `session_get` or `session_inspect` for its generated identity, state and revision. Create a workflow with that identity and baseline revision. Main-agent operations own sessions and workflows; assigned subagents refine candidates and reviewers review them. Close the owned session after workflow acceptance or cancellation.
 ## Install and update
 
-### RC4 prerelease bootstrap
+Use the stable GitHub release. These commands download and verify the bootstrap sidecar before running the installer; no system Node/npm or consumer-project Playwright setup is required.
 
-After the `v3.0.0-rc.4` GitHub prerelease is published, run this single command. It downloads and verifies the pinned bootstrap and then runs the RC4 plugin installer:
+### Latest stable release
 
 ```bash
-set -euo pipefail; umask 077; d="$(mktemp -d "${TMPDIR:-/tmp}/spectre-bootstrap.XXXXXX")"; trap 'rm -rf -- "$d"' EXIT; url='https://github.com/Geeboh/SPECTRE/releases/download/v3.0.0-rc.4/bootstrap-spectre.sh'; curl -fL --max-time 20 -o "$d/bootstrap-spectre.sh" "$url"; curl -fL --max-time 20 -o "$d/bootstrap-spectre.sh.sha256" "$url.sha256"; (cd "$d" && sha256sum -c bootstrap-spectre.sh.sha256); bash "$d/bootstrap-spectre.sh" --plugin --channel prerelease
+set -euo pipefail; umask 077; d="$(mktemp -d "${TMPDIR:-/tmp}/spectre-bootstrap.XXXXXX")"; trap 'rm -rf -- "$d"' EXIT; base='https://github.com/Geeboh/SPECTRE/releases/latest/download'; curl -fL --max-time 30 -o "$d/bootstrap-spectre.sh" "$base/bootstrap-spectre.sh"; curl -fL --max-time 30 -o "$d/bootstrap-spectre.sh.sha256" "$base/bootstrap-spectre.sh.sha256"; (cd "$d" && sha256sum -c bootstrap-spectre.sh.sha256); bash "$d/bootstrap-spectre.sh" --plugin --channel stable
 ```
 
-The pinned tag URL is required for RC4. GitHub's `latest` release endpoint normally selects stable releases, not prereleases. The bootstrap verifies the matching archive and sidecar before calling the existing transactional installer. Release assets and manifest contain release-relative names and metadata only; never local paths or credentials. Bootstrap supports Linux x86-64 only. The release build renders the script and sidecar with `SPECTRE_RELEASE_STAGE="$RELEASE_STAGE" npm run render:bootstrap`.
-
-
-### Existing RC3 migration
-
-RC3 is immutable and cannot use the corrected forward updater. For the one-time RC3-to-RC4 transition, use a checksum-verified corrected RC4 package and run `./install.sh --plugin` from that package. Then use the installed `spectre` launcher for ongoing updates. The published RC3 archive SHA-256 is `cb8848827949817f331643af105b915c0dee7a0ec5553c236f8b9770a9637ad2`.
-
-For a local or offline candidate, use `spectre update --source /absolute/path/to/verified-candidate`. This avoids GitHub release discovery; dependency or browser provisioning may still need network access or existing caches. Full offline behavior is unverified.
-
-### Ongoing updates, status, diagnostics, and rollback
-
-Run automatic prerelease updates, check availability without writing, or inspect status and diagnostics:
+### Version-pinned stable release
 
 ```bash
+set -euo pipefail; umask 077; d="$(mktemp -d "${TMPDIR:-/tmp}/spectre-bootstrap.XXXXXX")"; trap 'rm -rf -- "$d"' EXIT; base='https://github.com/Geeboh/SPECTRE/releases/download/v3.0.0'; curl -fL --max-time 30 -o "$d/bootstrap-spectre.sh" "$base/bootstrap-spectre.sh"; curl -fL --max-time 30 -o "$d/bootstrap-spectre.sh.sha256" "$base/bootstrap-spectre.sh.sha256"; (cd "$d" && sha256sum -c bootstrap-spectre.sh.sha256); bash "$d/bootstrap-spectre.sh" --plugin --channel stable
+```
+
+Use `--standalone` instead of `--plugin` to skip OMP registration.
+
+### Explicit prerelease installation
+
+```bash
+set -euo pipefail; umask 077; d="$(mktemp -d "${TMPDIR:-/tmp}/spectre-bootstrap.XXXXXX")"; trap 'rm -rf -- "$d"' EXIT; base='https://github.com/Geeboh/SPECTRE/releases/download/v3.0.0-rc.4'; curl -fL --max-time 30 -o "$d/bootstrap-spectre.sh" "$base/bootstrap-spectre.sh"; curl -fL --max-time 30 -o "$d/bootstrap-spectre.sh.sha256" "$base/bootstrap-spectre.sh.sha256"; (cd "$d" && sha256sum -c bootstrap-spectre.sh.sha256); bash "$d/bootstrap-spectre.sh" --plugin --channel prerelease
+```
+
+### RC3 migration
+
+RC3's updater cannot hand off to the new lifecycle. Install GA through the version-pinned stable bootstrap above; its incoming installer performs the supported RC3-to-GA migration and preserves compatible user data. Do not run RC3's old updater for this transition.
+
+### Update, status, recovery, and removal
+
+```bash
+spectre update
 spectre update --channel prerelease
+spectre update --version 3.0.0
 spectre update --check
+spectre update --check --channel prerelease
+spectre version
 spectre status --json
 spectre doctor --json
+spectre selftest --json
+spectre rollback
+spectre uninstall
 ```
 
-Failed activation restores the previous working generation automatically. For a manual rollback to the previously published RC3 package, run this command. It downloads and checksum-verifies RC3, uninstalls only SPECTRE-owned components, keeps user data, then reinstalls RC3:
+Stable is the default update channel. `--version` selects one exact newer release and never permits a downgrade. `spectre rollback` reinstalls the previous verified SPECTRE generation; it preserves user state and defers while a managed browser session or Live Lab workflow is active. Failed activation rolls back automatically. `spectre uninstall` removes only owned components and retains configuration/history; purge requires explicit confirmation.
 
-```bash
-set -euo pipefail; umask 077; d="$(mktemp -d "${TMPDIR:-/tmp}/spectre-rollback.XXXXXX")"; trap 'rm -rf -- "$d"' EXIT; base='https://github.com/Geeboh/SPECTRE/releases/download/v3.0.0-rc.3'; archive='spectre-3.0.0-rc.3-linux-x64.tar.gz'; curl -fL --max-time 30 -o "$d/$archive" "$base/$archive"; curl -fL --max-time 30 -o "$d/$archive.sha256" "$base/$archive.sha256"; (cd "$d" && sha256sum -c "$archive.sha256"); tar -xzf "$d/$archive" -C "$d"; spectre uninstall; cd "$d/spectre-3.0.0-rc.3"; ./install.sh --plugin
-```
+Only Linux x86-64 with Chromium is qualified. Firefox, WebKit, branded browser channels, comparative engine matrices, and adaptive multi-browser orchestration are deferred post-GA.
 
-Only Linux x86-64 is qualified for RC4. Provider-backed model inference is outside lifecycle qualification. RC4 remains a prerelease, not stable 3.0.0.
+
+## Post-GA roadmap
+
+Deferred outside v3.0.0 scope: managed Firefox/Gecko, WebKit, branded Chrome and Edge channels, cross-browser comparison matrices, engine-specific accessibility diagnostics, intelligent browser selection, and adaptive multi-browser orchestration.
 
 ## Automatic adoption
 

@@ -20,6 +20,12 @@ test('archive and global skill install expose only SPECTRE-owned active entrypoi
     assert.ok(members.includes('package/src/browser-cache.mjs'));
     assert.ok(members.includes('package/skills/spectre/SKILL.md'));
     assert.ok(members.includes('package/docs/release-3.0.0-rc.4.md'));
+    assert.ok(members.includes('package/docs/release-3.0.0.md'));
+    assert.ok(members.includes('package/docs/rfcs/SPECTRE-LIVE-LAB.md'));
+    assert.ok(members.includes('package/docs/rfcs/SPECTRE-ZERO-FRICTION-LIFECYCLE.md'));
+    assert.ok(members.includes('package/docs/rfcs/SPECTRE-MODEL-INDEPENDENT-SELFTEST.md'));
+    assert.ok(members.includes('package/docs/release-lifecycle.md'));
+    assert.ok(members.includes('package/CHANGELOG.md'));
     assert.ok(!members.some(member => /^package\/(?:skills\/playwright-fast\/|bin\/pw-smart\.mjs$)/.test(member)));
     assert.deepEqual(Object.keys(manifest.bin), ['spectre']);
     assert.equal(manifest.dependencies.playwright, '1.65.2');

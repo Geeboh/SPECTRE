@@ -6,7 +6,7 @@ import { isAbsolute, join, resolve } from 'node:path';
 import { inspectLifecycle, summarizeLifecycle } from './spectre-lifecycle.mjs';
 import { dashboardConfigPath, readDashboardConfig } from '../src/dashboard-auth.mjs';
 
-const VERSION = '3.0.0-rc.4';
+const VERSION = '3.0.0';
 const HELP = `Usage: spectre status [--config PATH] [--data PATH] [--json]
 
 Read local SPECTRE configuration and database status without starting services.`;
