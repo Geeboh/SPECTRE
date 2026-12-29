@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { readFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -113,6 +114,45 @@ test('provisions pinned Node without system node or npm', { skip: process.env.SP
     assert.equal(second.status, 0, second.stderr);
     assert.equal(second.stdout.trim(), nodePath);
     assert.equal(existsSync(join(root, 'data', 'spectre', 'runtimes', 'node-v26.15.0-x64', '.spectre-node-runtime')), true);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+
+test('retained immutable archive is reused across separate runtime installations, without curl', () => {
+  const root = mkdtempSync(join(tmpdir(), 'spectre-reuse-'));
+  const tools = join(root, 'bin');
+  try {
+    linkTools(tools, ['uname', 'curl', 'sha256sum', 'tar', 'xz', 'grep', 'mktemp', 'mkdir', 'mv', 'rm', 'rmdir', 'stat', 'ln', 'chmod', 'cp']);
+    const fixture = join(root, 'fixture');
+    mkdirSync(join(fixture, 'node-fixture', 'bin'), { recursive: true });
+    writeFileSync(join(fixture, 'node-fixture', 'bin', 'node'), '#!/bin/sh\necho v26.15.0\n', { mode: 0o755 });
+    writeFileSync(join(fixture, 'node-fixture', 'bin', 'npm'), '#!/bin/sh\necho 11.0.0\n', { mode: 0o755 });
+    const archive = join(root, 'fixture.tar.xz');
+    const tar = spawnSync('tar', ['-cJf', archive, '-C', fixture, 'node-fixture']);
+    assert.equal(tar.status, 0, String(tar.stderr));
+    const hash = createHash('sha256').update(readFileSync(archive)).digest('hex');
+    const candidate = join(root, 'bootstrap.sh');
+    // Only replace the release checksum in the synthetic offline fixture.
+    writeFileSync(candidate, readFileSync(script, 'utf8').replace(/NODE_SHA256=[0-9a-f]{64}/g, 'NODE_SHA256=' + hash));
+    const count = join(root, 'network-count');
+    rmSync(join(tools, 'curl'));
+    writeFileSync(join(tools, 'curl'), '#!/bin/sh\nprintf "download\\n" >> "$MOCK_COUNT"\nwhile [ "$1" != -o ]; do shift; done\ncp "$MOCK_ARCHIVE" "$2"\n', { mode: 0o755 });
+    const store = join(root, 'store');
+    const base = { ...process.env, HOME: root, PATH: tools, EMBERCACHE_RESOURCE_ROOT: store, MOCK_COUNT: count, MOCK_ARCHIVE: archive };
+    const first = spawnSync('/bin/bash', [candidate], { cwd: root, env: { ...base, XDG_DATA_HOME: join(root, 'data-one') }, encoding: 'utf8' });
+    assert.equal(first.status, 0, first.stderr);
+    assert.match(first.stderr, /retained pinned Node archive/);
+    const object = join(store, 'objects', hash.slice(0, 2), hash);
+    assert.equal(createHash('sha256').update(readFileSync(object)).digest('hex'), hash);
+    rmSync(join(tools, 'curl'));
+    writeFileSync(join(tools, 'curl'), '#!/bin/sh\nexit 99\n', { mode: 0o755 });
+    const second = spawnSync('/bin/bash', [candidate], { cwd: root, env: { ...base, XDG_DATA_HOME: join(root, 'data-two') }, encoding: 'utf8' });
+    assert.equal(second.status, 0, second.stderr);
+    assert.match(second.stderr, /verified retained Node archive; no download/);
+    assert.ok(existsSync(second.stdout.trim()));
+    assert.equal(readFileSync(count, 'utf8').trim(), 'download');
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

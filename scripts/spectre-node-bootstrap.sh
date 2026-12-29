@@ -49,7 +49,8 @@ if ! mkdir "$lock" 2>/dev/null; then
   exit 2
 fi
 stage=$(mktemp -d "$runtime_parent/.node-stage.XXXXXX")
-cleanup() { rm -rf "$stage"; rmdir "$lock" 2>/dev/null || true; }
+cache_tmp=""
+cleanup() { [[ -z "$cache_tmp" ]] || rm -f -- "$cache_tmp"; rm -rf "$stage"; rmdir "$lock" 2>/dev/null || true; }
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' HUP TERM
@@ -69,12 +70,54 @@ if [[ -e "$runtime_root" || -L "$runtime_root" ]]; then
   exit 0
 fi
 
+# STD-REUSE-01: the pinned archive is immutable, not tied to the runtime
+# installation generation. Share Embercache's existing CAS layout; use no extra
+# service or Python dependency. Invalid retained content is never overwritten.
 archive=node-${NODE_VERSION}-linux-${NODE_ARCH}.tar.xz
-curl --fail --location --silent --show-error --max-time 180 --proto '=https' --tlsv1.2 "https://nodejs.org/dist/${NODE_VERSION}/${archive}" -o "$stage/$archive"
-printf '%s  %s\n' "$NODE_SHA256" "$stage/$archive" | sha256sum --check --status || { printf 'Node runtime checksum mismatch for %s.\n' "$archive" >&2; exit 2; }
+store=${EMBERCACHE_RESOURCE_ROOT:-${XDG_CACHE_HOME:-$HOME/.cache}/embercache/resources}
+bucket=$store/objects/${NODE_SHA256:0:2}
+cached=$bucket/$NODE_SHA256
+archive_path=$stage/$archive
+cache_ok=0
+if [[ "$store" = /* ]] && command -v stat >/dev/null && command -v ln >/dev/null && command -v chmod >/dev/null; then
+  if (umask 077; mkdir -p "$bucket") &&
+     [[ "$(cd -P -- "$bucket" && pwd -P)" == "$bucket" ]] &&
+     [[ -O "$store" && -O "$store/objects" && -O "$bucket" && ! -L "$store" && ! -L "$store/objects" && ! -L "$bucket" ]] &&
+     [[ "$(stat -c '%a' "$store")" == 700 && "$(stat -c '%a' "$store/objects")" == 700 && "$(stat -c '%a' "$bucket")" == 700 ]]; then
+    cache_ok=1
+  fi
+fi
+verified_archive() {
+  [[ -f "$1" && ! -L "$1" ]] && printf '%s  %s\n' "$NODE_SHA256" "$1" | sha256sum --check --status
+}
+if (( cache_ok )) && verified_archive "$cached"; then
+  archive_path=$cached
+  printf 'STD-REUSE-01: verified retained Node archive; no download.\n' >&2
+else
+  if (( cache_ok )) && [[ ! -e "$cached" && ! -L "$cached" ]]; then
+    cache_tmp=$(mktemp "$bucket/.incoming.XXXXXX")
+    archive_path=$cache_tmp
+  fi
+  curl --fail --location --silent --show-error --max-time 180 --proto '=https' --tlsv1.2 "https://nodejs.org/dist/${NODE_VERSION}/${archive}" -o "$archive_path"
+  verified_archive "$archive_path" || { printf 'Node runtime checksum mismatch for %s.\n' "$archive" >&2; exit 2; }
+  if [[ -n "$cache_tmp" ]]; then
+    chmod 400 "$cache_tmp"
+    # Atomic no-clobber publishing. A concurrent producer may win; each can
+    # still use its independently verified bytes without changing the winner.
+    if ln "$cache_tmp" "$cached" 2>/dev/null; then
+      archive_path=$cached
+      printf 'STD-REUSE-01: retained pinned Node archive.\n' >&2
+    elif verified_archive "$cached"; then
+      archive_path=$cached
+    else
+      printf 'Retained cache entry was not replaced; using private verified archive.\n' >&2
+    fi
+  fi
+fi
 mkdir "$stage/extracted"
-tar -xJf "$stage/$archive" -C "$stage/extracted" --strip-components=1 --no-same-owner --no-same-permissions
+tar -xJf "$archive_path" -C "$stage/extracted" --strip-components=1 --no-same-owner --no-same-permissions
 check_runtime "$stage/extracted" || { printf 'Downloaded Node runtime failed its health check.\n' >&2; exit 2; }
 printf 'name=omp-spectre\nversion=%s\narchitecture=%s\nsha256=%s\n' "$NODE_VERSION" "$NODE_ARCH" "$NODE_SHA256" > "$stage/extracted/.spectre-node-runtime"
 mv "$stage/extracted" "$runtime_root"
 printf '%s\n' "$runtime_root/bin/node"
+
